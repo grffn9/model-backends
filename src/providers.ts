@@ -1,5 +1,7 @@
 import { checkBackend, lookupOnce } from "./availability.ts";
-import type { Account, Connections } from "./types.ts";
+import { PROVIDER_CATALOG } from "./catalog.ts";
+import type { CatalogId, ConnectMethod } from "./catalog.ts";
+import type { Account, Backend, Connections } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -92,6 +94,10 @@ export interface Provider {
   cli: ProviderCli | null;
   /** Another way to link it, such as the `ant` sign-in for the Claude API. */
   signIn: string | null;
+  /** The catalog provider a person connects to link it, or null for one it doesn't list. */
+  catalog: CatalogId | null;
+  /** How a person can connect it, the preferred first; empty for none the catalog lists. */
+  connect: ConnectMethod[];
 }
 
 export interface ProviderDeps {
@@ -102,6 +108,22 @@ export interface ProviderDeps {
 }
 
 const unique = <T>(values: T[]) => [...new Set(values)];
+
+/** The catalog provider an account's backends connect through: a plan's CLI, or a key. */
+function catalogFor(backends: Backend[]) {
+  const id = backends.some((backend) => backend.adapter === "claude-cli" && !backend.baseUrl)
+    ? "claude"
+    : backends.some((backend) => backend.adapter === "copilot")
+      ? "copilot"
+      : null;
+  return (
+    PROVIDER_CATALOG.find((provider) => provider.id === id) ??
+    PROVIDER_CATALOG.find((provider) =>
+      backends.some((backend) => provider.env && backend.apiKeyEnv === provider.env),
+    ) ??
+    null
+  );
+}
 
 function folderSignIn(name: string, value: string, platform: NodeJS.Platform): string {
   const help = FOLDER_HELP[name];
@@ -131,6 +153,7 @@ export function describeProviders(config: Connections, deps: ProviderDeps): Prov
     );
     const command = backends.find((backend) => backend.command)?.command;
     const help = command ? CLI_HELP[command] : undefined;
+    const catalog = catalogFor(backends);
 
     return {
       account: account.id,
@@ -160,6 +183,8 @@ export function describeProviders(config: Connections, deps: ProviderDeps): Prov
       signIn: backends.some((backend) => backend.adapter === "anthropic")
         ? 'Or leave the key empty and sign in once with the ant CLI: "ant auth login"'
         : null,
+      catalog: catalog?.id ?? null,
+      connect: catalog ? [...catalog.methods] : [],
     };
   });
 }

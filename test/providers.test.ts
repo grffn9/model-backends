@@ -145,3 +145,22 @@ test("each CLI is looked up once, however many models use it", () => {
   describeProviders(config, deps({}, { hasCommand: (command) => (looked.push(command), true) }));
   assert.deepEqual([...looked].sort(), [...new Set(looked)].sort());
 });
+
+test("each account says how a person connects it", () => {
+  const config = parseConnections(small, {});
+  const providers = describeProviders(config, deps({}));
+  assert.deepEqual(
+    providers.map((p) => [p.account, p.catalog, p.connect]),
+    [
+      ["ghcp", "copilot", ["device", "key"]],
+      ["pro", "claude", ["terminal"]],
+      ["oa", "openai", ["key"]],
+      ["claude-api", "anthropic", ["key"]],
+    ],
+  );
+  const example = parseConnections(shipped, {});
+  const byAccount = new Map(describeProviders(example, deps({})).map((p) => [p.account, p]));
+  assert.deepEqual(byAccount.get("openrouter")?.connect, ["oauth", "key"]);
+  assert.deepEqual(byAccount.get("codex")?.connect, [], "Codex plans connect only on this machine");
+  assert.deepEqual(byAccount.get("antigravity")?.connect, []);
+});
