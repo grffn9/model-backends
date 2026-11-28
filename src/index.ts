@@ -6,6 +6,59 @@ export { checkBackend, findCommand, lookupOnce } from "./availability.ts";
 export { antConfigDir, claudeCredential } from "./claude-auth.ts";
 export type { ClaudeCredential } from "./claude-auth.ts";
 export { withoutSecrets } from "./secret-env.ts";
+export {
+  ANTHROPIC_VERSION,
+  ConnectError,
+  PROVIDER_CATALOG,
+  catalogProvider,
+  checkKey,
+  providerForKey,
+  validateKey,
+} from "./catalog.ts";
+export type {
+  CatalogId,
+  CatalogProvider,
+  CheckOptions,
+  ConnectErrorKind,
+  ConnectMethod,
+  FetchFn,
+} from "./catalog.ts";
+export {
+  OPENROUTER_AUTH_URL,
+  OPENROUTER_KEYS_URL,
+  OpenRouterSignIns,
+  SIGN_IN_TTL_MS,
+  checkCallbackState,
+  codeChallenge,
+  exchangeOpenRouterCode,
+  startOpenRouterSignIn,
+} from "./openrouter-sign-in.ts";
+export type { PendingSignIn } from "./openrouter-sign-in.ts";
+export {
+  COPILOT_TOKEN_ENV,
+  GITHUB_TOKEN_ENVS,
+  pollDeviceSignIn,
+  refreshGitHubToken,
+  startDeviceSignIn,
+  waitForDeviceSignIn,
+} from "./github-device.ts";
+export type { DevicePoll, DeviceSignIn, GitHubApp, GitHubToken } from "./github-device.ts";
+export { ClaudeLogin, SIGNED_IN_MARKER, claudeLoginEnv, screenLines } from "./claude-login.ts";
+export type {
+  ClaudeLoginOptions,
+  ClaudeLoginSnapshot,
+  PtyProcess,
+  RunCommand,
+  SpawnPty,
+} from "./claude-login.ts";
+export {
+  HOST_CLAUDE_SIGN_INS,
+  claudeCliLogin,
+  copilotCliLogin,
+  forUser,
+  openRouterClaudeEnv,
+} from "./user-logins.ts";
+export type { UserAi } from "./user-logins.ts";
 export type { WithoutSecretsOptions } from "./secret-env.ts";
 export { describeProviders, settableEnv } from "./providers.ts";
 export type {
