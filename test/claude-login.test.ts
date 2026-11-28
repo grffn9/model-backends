@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, test } from "node:test";
+import { ClaudeLogin, SIGNED_IN_MARKER, claudeLoginEnv, screenLines } from "../src/claude-login.ts";
+import type { PtyProcess, RunCommand, SpawnPty } from "../src/claude-login.ts";
+
+const folders: string[] = [];
+afterEach(() => {
+  for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function folder(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "model-backends-claude-login-"));
+  folders.push(dir);
+  return path.join(dir, "claude");
+}
+
+class FakePty implements PtyProcess {
+  written: string[] = [];
+  killed = false;
+  private data: ((data: string) => void)[] = [];
+  private exit: ((event: { exitCode: number }) => void)[] = [];
+  onData(listener: (data: string) => void) {
+    this.data.push(listener);
+  }
+  onExit(listener: (event: { exitCode: number }) => void) {
+    this.exit.push(listener);
+  }
+  write(data: string) {
+    this.written.push(data);
+  }
+  kill() {
+    this.killed = true;
+  }
+  print(data: string) {
+    for (const listener of this.data) listener(data);
+  }
+  close(exitCode: number) {
+    for (const listener of this.exit) listener({ exitCode });
+  }
+}
+
+function harness(loggedIn = true) {
+  const spawned: { file: string; args: string[]; options: Parameters<SpawnPty>[2] }[] = [];
+  const ptys: FakePty[] = [];
+  const runs: { args: string[]; env: Record<string, string> }[] = [];
+  const spawnPty: SpawnPty = (file, args, options) => {
+    spawned.push({ file, args, options });
+    const pty = new FakePty();
+    ptys.push(pty);
+    return pty;
+  };
+  const run: RunCommand = async (_file, args, options) => {
+    runs.push({ args, env: options.env });
+    return { code: 0, stdout: JSON.stringify({ loggedIn, authMethod: "claude.ai" }) };
+  };
+  const env = {
+    PATH: "/usr/bin",
+    HOME: "/home/ann",
+    LC_ALL: "en_US.UTF-8",
+    ANTHROPIC_API_KEY: "sk-ant-host",
+    CLAUDE_CODE_OAUTH_TOKEN: "host-token",
+    ANTHROPIC_AUTH_TOKEN: "host-auth",
+    GH_TOKEN: "gho_host",
+    APP_SECRET_KEY: "s",
+    DATABASE_URL: "postgres://x",
+    CLAUDE_CONFIG_DIR: "/home/host/.claude",
+  };
+  const dir = folder();
+  const login = new ClaudeLogin({ folder: dir, command: "claude", env, spawnPty, run });
+  return { login, spawned, ptys, runs, dir };
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("the sign-in environment holds the folder and none of the host's secrets", () => {
+  const env = claudeLoginEnv("/data/ann/claude", {
+    PATH: "/usr/bin",
+    Path: "C:\\Windows",
+    SystemRoot: "C:\\Windows",
+    LC_CTYPE: "UTF-8",
+    ANTHROPIC_API_KEY: "sk-ant-host",
+    CLAUDE_CODE_OAUTH_TOKEN: "t",
+    ANTHROPIC_AUTH_TOKEN: "t",
+    ANTHROPIC_BASE_URL: "https://proxy",
+    GITHUB_TOKEN: "t",
+    CLAUDE_CONFIG_DIR: "/host",
+    SESSION_SECRET: "s",
+  });
+  assert.deepEqual(env, {
+    PATH: "/usr/bin",
+    Path: "C:\\Windows",
+    SystemRoot: "C:\\Windows",
+    LC_CTYPE: "UTF-8",
+    CLAUDE_CONFIG_DIR: "/data/ann/claude",
+    TERM: "xterm-256color",
+    COLUMNS: "1000",
+    DISABLE_AUTOUPDATER: "1",
+  });
+});
+
+test("screen lines drop escape codes and redraws", () => {
+  const raw =
+    "\x1b[2J\x1b[HOpening browser…\r\n\x1b]0;title\x07\x1b[1mPaste code here:\x1b[0m \r\n" +
+    "\x1b[HOpening browser…\r\nhttps://claude.ai/oauth/authorize?code=true&x=1\r\n";
+  assert.deepEqual(screenLines(raw), [
+    "Opening browser…",
+    "Paste code here:",
+    "https://claude.ai/oauth/authorize?code=true&x=1",
+  ]);
+});
+
+test("a sign-in runs unmodified claude auth login in the person's folder", async () => {
+  const { login, spawned, dir } = harness();
+  const snapshot = await login.start();
+  assert.equal(snapshot.state, "running");
+  assert.equal(spawned.length, 1);
+  const [run] = spawned;
+  assert.equal(run?.file, "claude");
+  assert.deepEqual(run?.args, ["auth", "login", "--claudeai"]);
+  assert.equal(run?.options.cwd, dir);
+  assert.equal(run?.options.cols, 1000);
+  assert.equal(run?.options.env.CLAUDE_CONFIG_DIR, dir);
+  for (const name of [
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+    "GH_TOKEN",
+    "APP_SECRET_KEY",
+    "DATABASE_URL",
+  ]) {
+    assert.equal(run?.options.env[name], undefined, `${name} must not reach the sign-in`);
+  }
+});
+
+test("the terminal's output is shown and a typed line is sent with Enter", async () => {
+  const { login, ptys } = harness();
+  await login.start();
+  const pty = ptys[0]!;
+  pty.print("\x1b[1mVisit https://claude.ai/oauth/authorize?x=1\x1b[0m\r\nPaste code here: ");
+  assert.deepEqual(login.snapshot().lines, [
+    "Visit https://claude.ai/oauth/authorize?x=1",
+    "Paste code here:",
+  ]);
+  login.send("abc#123\n");
+  assert.deepEqual(pty.written, ["abc#123\r"]);
+});
+
+test("a finished sign-in is checked with claude auth status and marked connected", async () => {
+  const { login, ptys, runs, dir } = harness(true);
+  await login.start();
+  assert.equal(login.connected(), false);
+  ptys[0]!.close(0);
+  await settle();
+  assert.deepEqual(runs[0]?.args, ["auth", "status", "--json"]);
+  assert.equal(runs[0]?.env.CLAUDE_CONFIG_DIR, dir);
+  const snapshot = login.snapshot();
+  assert.equal(snapshot.state, "signed-in");
+  assert.equal(snapshot.connected, true);
+  assert.deepEqual(login.login(), { CLAUDE_CONFIG_DIR: dir });
+  // The folder holds only what Claude Code wrote, and the empty marker.
+  assert.deepEqual(readdirSync(dir), [SIGNED_IN_MARKER]);
+});
+
+test("a sign-in that exits without signing in fails", async () => {
+  const notSignedIn = harness(false);
+  await notSignedIn.login.start();
+  notSignedIn.ptys[0]!.close(0);
+  await settle();
+  assert.equal(notSignedIn.login.snapshot().state, "failed");
+  assert.equal(notSignedIn.login.connected(), false);
+
+  const crashed = harness(true);
+  await crashed.login.start();
+  crashed.ptys[0]!.close(1);
+  await settle();
+  assert.equal(crashed.login.snapshot().state, "failed");
+  assert.equal(crashed.runs.length, 0);
+});
+
+test("starting again ends the open sign-in, and its exit is ignored", async () => {
+  const { login, ptys } = harness(true);
+  await login.start();
+  await login.start();
+  assert.equal(ptys[0]!.killed, true);
+  ptys[0]!.close(0);
+  await settle();
+  assert.equal(login.snapshot().state, "running");
+});
+
+test("typing with no sign-in open is refused", () => {
+  const { login } = harness();
+  assert.throws(() => login.send("code"), /No Claude sign-in is open/);
+});
+
+test("signing out runs claude auth logout, then deletes the folder", async () => {
+  const { login, ptys, runs, dir } = harness(true);
+  await login.start();
+  ptys[0]!.close(0);
+  await settle();
+  writeFileSync(path.join(dir, "settings.json"), "{}");
+  await login.signOut();
+  assert.deepEqual(runs.at(-1)?.args, ["auth", "logout"]);
+  assert.equal(runs.at(-1)?.env.CLAUDE_CONFIG_DIR, dir);
+  assert.equal(existsSync(dir), false);
+  assert.equal(login.connected(), false);
+});
+
+test("without Claude Code it says so", async () => {
+  const login = new ClaudeLogin({
+    folder: folder(),
+    env: { PATH: "" },
+    spawnPty: () => new FakePty(),
+  });
+  assert.equal(await login.unavailable(), "Claude Code isn't installed here");
+  await assert.rejects(login.start(), /isn't installed/);
+  assert.equal(await login.status(), false);
+});
