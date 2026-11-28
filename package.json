@@ -1,6 +1,6 @@
 {
   "name": "model-backends",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Connect AI token sources (subscription CLIs, API keys, OpenAI-compatible hosts) behind one streaming adapter, with live usage, caps and limit fallback.",
   "type": "module",
   "engines": {
@@ -27,6 +27,14 @@
     "@anthropic-ai/sdk": "1.12.0",
     "cross-spawn": "7.0.6",
     "yaml": "2.9.1"
+  },
+  "peerDependencies": {
+    "node-pty": ">=1.1.0"
+  },
+  "peerDependenciesMeta": {
+    "node-pty": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

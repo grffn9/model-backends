@@ -65,3 +65,15 @@ test("withoutSecrets leaves out unset variables and keeps look-alike names", () 
     MY_GITHUB_TOKEN_HELPER: "helper",
   });
 });
+
+test("withoutSecrets drops an OAuth app's client secret and refresh tokens", () => {
+  const env = withoutSecrets(
+    {
+      GITHUB_APP_CLIENT_SECRET: "s",
+      COPILOT_GITHUB_REFRESH_TOKEN: "ghr_x",
+      GITHUB_APP_CLIENT_ID: "Iv1.x",
+    },
+    { keepGithubTokens: true },
+  );
+  assert.deepEqual(env, { GITHUB_APP_CLIENT_ID: "Iv1.x" });
+});

@@ -71,3 +71,37 @@ export function antFolder(
 export function removeAntFolders(): void {
   for (const dir of antFolders.splice(0)) rmSync(dir, { recursive: true, force: true });
 }
+
+export interface FakeRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export type FakeReply = { status?: number; json?: unknown } | Error;
+
+/** A fetch that answers from a script and records every request, so no test reaches a provider. */
+export function fakeFetch(reply: (request: FakeRequest, index: number) => FakeReply) {
+  const requests: FakeRequest[] = [];
+  const fetchFn = (async (input: string | URL | Request, init: RequestInit = {}) => {
+    const headers: Record<string, string> = {};
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key] = value;
+    });
+    const request: FakeRequest = {
+      url: String(input),
+      method: init.method ?? "GET",
+      headers,
+      body: typeof init.body === "string" ? init.body : init.body ? String(init.body) : "",
+    };
+    requests.push(request);
+    const answer = reply(request, requests.length - 1);
+    if (answer instanceof Error) throw answer;
+    return new Response(JSON.stringify(answer.json ?? {}), {
+      status: answer.status ?? 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  return { fetch: fetchFn, requests };
+}

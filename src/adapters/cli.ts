@@ -78,17 +78,36 @@ export type SpawnFn = (
   options: SpawnOptionsWithoutStdio,
 ) => ChildProcessWithoutNullStreams;
 
-/** A CLI's environment: no secrets (Copilot keeps its GitHub token), then the backend's own. */
+/**
+ * A CLI's environment: no secrets (Copilot keeps the host's GitHub token, unless the backend
+ * has a person's own login), then the backend's own variables, then its login.
+ *
+ * A Claude Code backend with a baseUrl runs on that Anthropic-compatible host, such as
+ * OpenRouter's https://openrouter.ai/api, signed in with its own key: ANTHROPIC_BASE_URL, the
+ * key as ANTHROPIC_AUTH_TOKEN, and ANTHROPIC_API_KEY explicitly empty, as OpenRouter asks.
+ */
 export function childEnv(
   backend: Backend,
   base: Record<string, string | undefined> = process.env,
 ): Record<string, string> {
   const env: Record<string, string> = {
     NO_COLOR: "1",
-    ...withoutSecrets(base, { keepGithubTokens: backend.adapter === "copilot" }),
+    ...withoutSecrets(base, {
+      keepGithubTokens: backend.adapter === "copilot" && !backend.login,
+    }),
   };
   for (const [key, value] of Object.entries(backend.env)) {
     if (value) env[key] = value;
+  }
+  if (backend.adapter === "claude-cli" && backend.baseUrl) {
+    const key = backend.apiKey ?? (backend.apiKeyEnv ? base[backend.apiKeyEnv] : undefined);
+    env.ANTHROPIC_BASE_URL = backend.baseUrl;
+    if (key) env.ANTHROPIC_AUTH_TOKEN = key;
+    env.ANTHROPIC_API_KEY = "";
+  }
+  for (const [key, value] of Object.entries(backend.login ?? {})) {
+    if (value) env[key] = value;
+    else delete env[key];
   }
   return env;
 }
