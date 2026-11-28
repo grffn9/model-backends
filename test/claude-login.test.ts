@@ -1,9 +1,23 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
-import { ClaudeLogin, SIGNED_IN_MARKER, claudeLoginEnv, screenLines } from "../src/claude-login.ts";
+import {
+  ClaudeLogin,
+  SIGNED_IN_MARKER,
+  claudeLoginEnv,
+  screenLines,
+  spawnHelperProblem,
+} from "../src/claude-login.ts";
 import type { PtyProcess, RunCommand, SpawnPty } from "../src/claude-login.ts";
 
 const folders: string[] = [];
@@ -217,4 +231,17 @@ test("without Claude Code it says so", async () => {
   assert.equal(await login.unavailable(), "Claude Code isn't installed here");
   await assert.rejects(login.start(), /isn't installed/);
   assert.equal(await login.status(), false);
+});
+
+test("a node-pty spawn-helper without its execute bit is explained", () => {
+  const dir = folder();
+  const prebuilt = path.join(dir, "prebuilds", "darwin-arm64");
+  mkdirSync(prebuilt, { recursive: true });
+  const helper = path.join(prebuilt, "spawn-helper");
+  writeFileSync(helper, "", { mode: 0o644 });
+  assert.match(spawnHelperProblem(dir, "darwin", "arm64"), /isn't executable: run chmod \+x/);
+  chmodSync(helper, 0o755);
+  assert.equal(spawnHelperProblem(dir, "darwin", "arm64"), "");
+  assert.equal(spawnHelperProblem(dir, "win32", "x64"), "", "Windows uses ConPTY, no helper");
+  assert.equal(spawnHelperProblem(path.join(dir, "none"), "linux", "x64"), "");
 });

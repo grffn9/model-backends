@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import crossSpawn from "cross-spawn";
 import { findCommand } from "./availability.ts";
 
@@ -180,15 +181,56 @@ const runCommand: RunCommand = (file, args, options) =>
     });
   });
 
-/** node-pty, if the app installed it. Imported by name so this package doesn't require it. */
-async function loadNodePty(): Promise<SpawnPty | null> {
-  const name = "node-pty";
+const NO_NODE_PTY = "Signing in to Claude here needs node-pty: npm install node-pty";
+
+/**
+ * node-pty's macOS and Linux prebuilds start the terminal through a spawn-helper binary, which
+ * some releases ship without its execute bit (and npm may block the install script that would
+ * fix it). Says how to fix that rather than failing with posix_spawnp's bare error.
+ */
+export function spawnHelperProblem(
+  packageDir: string,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string {
+  if (platform === "win32") return "";
+  const helpers = [
+    path.join(packageDir, "build", "Release", "spawn-helper"),
+    path.join(packageDir, "prebuilds", `${platform}-${arch}`, "spawn-helper"),
+  ].filter((file) => existsSync(file));
+  if (!helpers.length) return "";
+  if (helpers.some((file) => isExecutable(file))) return "";
+  return `node-pty's spawn-helper isn't executable: run chmod +x "${helpers.at(-1)}"`;
+}
+
+function isExecutable(file: string): boolean {
   try {
-    const pty = (await import(name)) as { spawn?: SpawnPty; default?: { spawn?: SpawnPty } };
-    return pty.spawn ?? pty.default?.spawn ?? null;
+    accessSync(file, constants.X_OK);
+    return true;
   } catch {
-    return null;
+    return false;
   }
+}
+
+/** node-pty, if the app installed it. Imported by name so this package doesn't require it. */
+async function loadNodePty(): Promise<{ spawn: SpawnPty } | { problem: string }> {
+  const name = "node-pty";
+  let pty: { spawn?: SpawnPty; default?: { spawn?: SpawnPty } };
+  try {
+    pty = (await import(name)) as typeof pty;
+  } catch {
+    return { problem: NO_NODE_PTY };
+  }
+  const spawn = pty.spawn ?? pty.default?.spawn;
+  if (!spawn) return { problem: NO_NODE_PTY };
+  let packageDir = "";
+  try {
+    packageDir = path.dirname(path.dirname(fileURLToPath(import.meta.resolve(name))));
+  } catch {
+    // Resolved by import above; without a path there is nothing more to check.
+  }
+  const problem = packageDir ? spawnHelperProblem(packageDir) : "";
+  return problem ? { problem } : { spawn };
 }
 
 /** One person's Claude Code sign-in: their config folder, and the sign-in terminal while open. */
@@ -223,10 +265,9 @@ export class ClaudeLogin {
   /** Why this machine can't sign in to Claude here, or "". */
   async unavailable(): Promise<string> {
     if (!this.command()) return "Claude Code isn't installed here";
-    if (!this.spawnPty && !(await loadNodePty())) {
-      return "Signing in to Claude here needs node-pty: npm install node-pty";
-    }
-    return "";
+    if (this.spawnPty) return "";
+    const pty = await loadNodePty();
+    return "problem" in pty ? pty.problem : "";
   }
 
   /** Whether Claude Code said this folder is signed in, the last time it was asked. */
@@ -263,9 +304,12 @@ export class ClaudeLogin {
   async start(): Promise<ClaudeLoginSnapshot> {
     const command = this.command();
     if (!command) throw new Error("Claude Code isn't installed here");
-    const spawnPty = this.spawnPty ?? (await loadNodePty());
-    if (!spawnPty)
-      throw new Error("Signing in to Claude here needs node-pty: npm install node-pty");
+    let spawnPty = this.spawnPty;
+    if (!spawnPty) {
+      const loaded = await loadNodePty();
+      if ("problem" in loaded) throw new Error(loaded.problem);
+      spawnPty = loaded.spawn;
+    }
     this.cancel();
     mkdirSync(this.folder, { recursive: true });
     rmSync(path.join(this.folder, SIGNED_IN_MARKER), { force: true });

@@ -43,7 +43,13 @@ export {
   waitForDeviceSignIn,
 } from "./github-device.ts";
 export type { DevicePoll, DeviceSignIn, GitHubApp, GitHubToken } from "./github-device.ts";
-export { ClaudeLogin, SIGNED_IN_MARKER, claudeLoginEnv, screenLines } from "./claude-login.ts";
+export {
+  ClaudeLogin,
+  SIGNED_IN_MARKER,
+  claudeLoginEnv,
+  screenLines,
+  spawnHelperProblem,
+} from "./claude-login.ts";
 export type {
   ClaudeLoginOptions,
   ClaudeLoginSnapshot,

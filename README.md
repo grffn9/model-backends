@@ -7,7 +7,7 @@ Extracted from [model-switchboard](https://github.com/grffn9/model-switchboard).
 ## Install
 
 ```bash
-npm install github:grffn9/model-backends#v0.1.0
+npm install github:grffn9/model-backends#v0.2.0
 ```
 
 Installing from git runs `prepare`, which builds `dist/`. Node 24 or later is required.
@@ -63,8 +63,54 @@ for await (const event of runWithFallback({
 | `checkBackend`, `describeProviders`                  | Whether each backend is set up, and how to link each account (key URL, CLI install and sign-in).                                                |
 | `LiveUsage`, `defaultReaders`                        | Reads real usage: Copilot credits, Claude 5-hour and weekly percentages, Codex windows and credits.                                             |
 | `UsageLedger`                                        | SQLite (`node:sqlite`) record of calls, caps you set and cooldowns. It never stores prompt text.                                                |
-| `withoutSecrets`                                     | Strips API keys from a child process environment, so a subscription CLI is never billed as API.                                                 |
+| `withoutSecrets`                                     | Strips API keys and OAuth client secrets from a child process environment, so a subscription CLI is never billed as API.                        |
 | `BackendError`                                       | Every failure has a `kind`: `rate_limit`, `auth`, `unavailable`, `timeout`, `bad_request`, `refused` or `cancelled`.                            |
+
+## Connect each person's own AI
+
+For an app several people share, where each brings their own AI instead of spending the host's. The app keeps each person's keys and logins itself (encrypted, per user); these helpers recognize, check and obtain them, and run that person on them.
+
+| Provider          | Connects with                                                         | Helpers                                                                              |
+| ----------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Claude Pro or Max | Claude Code's own sign-in, `claude auth login`, in a terminal         | `ClaudeLogin`                                                                        |
+| Anthropic         | an API key                                                            | `checkKey`                                                                           |
+| OpenRouter        | signing in (OAuth with PKCE), or a key                                | `OpenRouterSignIns`, `startOpenRouterSignIn`, `exchangeOpenRouterCode`               |
+| GitHub Copilot    | GitHub's device flow through your GitHub App, or a fine-grained token | `startDeviceSignIn`, `pollDeviceSignIn`, `waitForDeviceSignIn`, `refreshGitHubToken` |
+| OpenAI            | an API key                                                            | `checkKey`                                                                           |
+| Google Gemini     | an API key                                                            | `checkKey`                                                                           |
+
+`PROVIDER_CATALOG` lists each one's key pattern, where to make a key, and how it connects. `validateKey` catches a key pasted under the wrong provider ("That looks like an Anthropic key, not an OpenAI one"). `checkKey` checks a key with a request that bills no tokens (listing models on Anthropic, OpenAI and Gemini, reading the key's own limits on OpenRouter, the token's user on GitHub): `"accepted"`, `"unchecked"` when the provider couldn't be reached, or a `ConnectError` of kind `refused`. `describeProviders` now says, per account, which catalog provider it is (`catalog`) and how a person connects it (`connect`).
+
+Then run the person only on what they connected:
+
+```ts
+import { forUser, runWithFallback } from "model-backends";
+
+const own = forUser(connections, {
+  keys: { OPENROUTER_API_KEY: user.openrouterKey },
+  claudeConfigDir: user.claudeFolder,
+  copilotToken: user.githubToken,
+});
+// own.backends are only the ones those open, each bound to them; nothing falls back to the host.
+```
+
+`forUser` binds each API backend to the person's key (`backend.apiKey`, which config files can't set) and each CLI backend to their login (`backend.login`): Claude Code gets their `CLAUDE_CONFIG_DIR`, with the host's `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` removed, and copilot gets their token as `COPILOT_GITHUB_TOKEN`, which it reads before `GH_TOKEN` and `GITHUB_TOKEN`, with those two removed. Codex and Antigravity backends are left out, and accounts lose `liveUsage`, since the readers would show the host's numbers; caps under `limits` still apply.
+
+### Plans, and what their providers allow
+
+- **Claude Pro or Max.** Anthropic lets a platform host the unmodified Claude Code binary for people who sign in to it with their own plan, but no app may collect, store or relay Claude.ai credentials itself ([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)). `ClaudeLogin` runs `claude auth login --claudeai` in a pseudo-terminal with `CLAUDE_CONFIG_DIR` set to the person's own folder and an allowlisted environment (no host sign-ins, keys or secrets). `snapshot().lines` is what the terminal shows, escape codes stripped; `send(line)` types the code Claude's page shows into it. Once Claude Code exits, `claude auth status --json` (`loggedIn`) decides whether it is connected; `signOut()` runs `claude auth logout` and deletes the folder. It never reads or stores the credential: Claude Code keeps it in that folder (on macOS, in a Keychain entry it names after the folder). Hosting Claude Code this way means accepting Anthropic's Commercial Terms, and the plan's limits are shared with the person's own Claude use.
+- **GitHub Copilot.** GitHub documents apps signing each user in to their own Copilot plan. Create a GitHub App (or OAuth App) with the device flow on and set `GITHUB_APP_CLIENT_ID`; `GITHUB_APP_CLIENT_SECRET` is needed only to refresh the expiring `ghu_` tokens a GitHub App gives. Accepted tokens are `gho_`, `ghu_` and `github_pat_` (a fine-grained token with the Copilot Requests permission).
+- **Not offered:** Google forbids Gemini CLI and Antigravity sign-ins in other apps, and OpenAI (ChatGPT plans through Codex) and xAI (SuperGrok) haven't approved other apps using them, so those connect by API key only.
+
+`ClaudeLogin` needs [node-pty](https://github.com/microsoft/node-pty), an optional peer dependency: `npm install node-pty` in the app that signs people in. Without it, `unavailable()` says so. node-pty 1.1.0's macOS prebuilds ship `spawn-helper` without its execute bit, and npm 12 blocks node-pty's install script by default; `unavailable()` then names the file to `chmod +x` instead of letting the sign-in fail with `posix_spawnp failed`. On Windows node-pty runs through ConPTY (Windows 10 1809 or later) and can start only Claude Code's native `claude.exe`, not the npm package's `claude.cmd` shim; Windows sign-in hasn't been tested.
+
+### OpenRouter
+
+`OpenRouterSignIns` keeps sign-ins under way in memory: `start(callbackUrl, owner)` returns the link to `https://openrouter.ai/auth` with an S256 code challenge and a state, and `finish(code, state, owner)` exchanges the callback's code and the verifier for a key at `/api/v1/auth/keys`. Each sign-in is used once, its state and owner must match, and it expires after 10 minutes. OpenRouter accepts any `localhost` port as the callback. An app with several processes keeps `PendingSignIn` itself, with `startOpenRouterSignIn`, `checkCallbackState` and `exchangeOpenRouterCode`.
+
+OpenRouter backends use the openai adapter (see [`examples/connections.yaml`](examples/connections.yaml)). `extraBody: { provider: { data_collection: deny } }` sends prompts only to providers that don't keep them, and `plugins: [{ id: web }]` turns on OpenRouter's web search, billed per search on top of the tokens.
+
+Claude Code itself can run through OpenRouter's Anthropic-compatible endpoint, with `ANTHROPIC_BASE_URL=https://openrouter.ai/api`, the key as `ANTHROPIC_AUTH_TOKEN`, and `ANTHROPIC_API_KEY=""`. A `claude-cli` backend with `baseUrl: https://openrouter.ai/api` and `apiKeyEnv: OPENROUTER_API_KEY` gets exactly those (`openRouterClaudeEnv`), with OpenRouter model names such as `anthropic/claude-sonnet-5.5`.
 
 ## Develop
 
