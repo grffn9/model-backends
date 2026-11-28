@@ -37,6 +37,8 @@ A TypeScript library that connects AI token sources (subscription CLIs, API keys
 - Keep API keys out of CLI child environments: every CLI spawn goes through `withoutSecrets`. Add a new provider's key pattern there.
 - CLI backends run tool-free in the empty sandbox folder unless the caller passes `folder` (agent mode).
 - Never store prompt text in the usage ledger.
+- A person's own keys and logins are bound at run time (`forUser`: `backend.apiKey`, `backend.login`), never read from a connections file, and their runs never fall back to the host's keys or sign-ins.
+- Offer a plan sign-in only where its provider lets other apps use it: today Claude Code's own `claude auth login` and GitHub's device flow. Never read, store or relay a Claude.ai credential.
 - Never ship a guessed limit or usage figure: the provider's real numbers, a cap the user set, or none.
 - A change to the public API (`src/index.ts`) bumps the version in `package.json` and gets a tag (`vX.Y.Z`), since apps pin a tag.
 
