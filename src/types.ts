@@ -77,6 +77,17 @@ export interface Backend {
   apiKeyEnv?: string;
   /** OpenAI-compatible only: extra request fields, such as OpenRouter's provider. */
   extraBody?: Record<string, unknown>;
+  /**
+   * One person's own API key, bound at run time by forUser and never read from a config file.
+   * Used instead of the apiKeyEnv variable.
+   */
+  apiKey?: string;
+  /**
+   * One person's own CLI sign-in, bound at run time by forUser and never read from a config
+   * file: variables the CLI gets, such as CLAUDE_CONFIG_DIR or COPILOT_GITHUB_TOKEN. An empty
+   * value removes that variable. With a login, the host's GitHub tokens never reach the CLI.
+   */
+  login?: Record<string, string>;
 }
 
 export interface ChatMessage {

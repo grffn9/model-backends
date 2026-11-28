@@ -52,7 +52,8 @@ export function checkBackend(
   env: Env = process.env,
   hasCommand: (command: string) => boolean = (command) => findCommand(command, env) !== null,
 ): { available: boolean; reason?: string } {
-  const missing = backend.requiresEnv.filter((name) => !env[name]);
+  const bound = backend.apiKey?.trim() ? backend.apiKeyEnv : undefined;
+  const missing = backend.requiresEnv.filter((name) => !env[name] && name !== bound);
   if (missing.length) return { available: false, reason: `Set ${missing.join(", ")}` };
   if (!backend.model) return { available: false, reason: "No model configured" };
   if (backend.adapter === "anthropic") {

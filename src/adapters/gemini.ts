@@ -32,7 +32,7 @@ function buildContents({ messages, attachments }: GenerateInput): unknown[] {
 }
 
 export const geminiAdapter: Adapter = async function* (backend, input) {
-  const apiKey = backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined;
+  const apiKey = backend.apiKey ?? (backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined);
   if (!apiKey) throw new BackendError("auth", `${backend.apiKeyEnv} is not set`);
   const { model, effort } = applyEffort(backend, input.effort);
   const generationConfig: Record<string, unknown> = {};

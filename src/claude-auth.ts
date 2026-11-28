@@ -76,8 +76,17 @@ function findSignIn(env: Env): string | null {
   return isFile(credentials) ? profile : null;
 }
 
-/** Picks the credential a Claude API backend uses, matching the Anthropic SDK's precedence. */
+/**
+ * Picks the credential a Claude API backend uses: a person's own key bound by forUser, else
+ * the Anthropic SDK's precedence.
+ */
 export function claudeCredential(backend: Backend, env: Env = process.env): ClaudeCredential {
+  // A person's own key, bound by forUser, never falls back to the host's sign-in.
+  if (backend.apiKey !== undefined) {
+    return backend.apiKey.trim()
+      ? { type: "api-key", apiKey: backend.apiKey.trim() }
+      : { type: "none", reason: "Connect your own Anthropic key" };
+  }
   const apiKey = backend.apiKeyEnv ? read(env, backend.apiKeyEnv) : undefined;
   if (apiKey) return { type: "api-key", apiKey };
   const profile = findSignIn(env);
