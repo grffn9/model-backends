@@ -161,6 +161,7 @@ test("each account says how a person connects it", () => {
   const example = parseConnections(shipped, {});
   const byAccount = new Map(describeProviders(example, deps({})).map((p) => [p.account, p]));
   assert.deepEqual(byAccount.get("openrouter")?.connect, ["oauth", "key"]);
+  assert.equal(byAccount.get("openrouter")?.cli, null, "Claude Code there signs in with the key");
   assert.deepEqual(byAccount.get("codex")?.connect, [], "Codex plans connect only on this machine");
   assert.deepEqual(byAccount.get("antigravity")?.connect, []);
 });

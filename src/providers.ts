@@ -151,7 +151,10 @@ export function describeProviders(config: Connections, deps: ProviderDeps): Prov
     const folderNames = unique(backends.flatMap((backend) => backend.requiresEnv)).filter(
       (name) => !keyNames.includes(name),
     );
-    const command = backends.find((backend) => backend.command)?.command;
+    // Claude Code on an Anthropic-compatible host signs in with that host's key, not its own.
+    const command = backends.find(
+      (backend) => backend.command && !(backend.adapter === "claude-cli" && backend.baseUrl),
+    )?.command;
     const help = command ? CLI_HELP[command] : undefined;
     const catalog = catalogFor(backends);
 
