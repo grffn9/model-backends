@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  listsModel,
+  modelLister,
+  ModelListError,
+  ModelLists,
+  parseAgyModels,
+  parseAnthropicModels,
+  parseGeminiModels,
+  parseOpenAiModels,
+} from "../src/models.ts";
+import type { ListedModel, ModelLister } from "../src/models.ts";
+import { makeBackend } from "./helpers.ts";
+
+/** What `agy models` prints for an account that can use Gemini 4 Hydrogen only. */
+const AGY_OUTPUT = [
+  "Fetching available models...",
+  "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+  "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)",
+  "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)",
+  "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+  "gpt-oss-120b\tGPT-OSS 120B",
+  "",
+].join("\r\n");
+
+const signal = new AbortController().signal;
+
+test("agy's effort variants collapse into one model with an {effort} slot", () => {
+  assert.deepEqual(parseAgyModels(AGY_OUTPUT), [
+    {
+      id: "gemini-4-hydrogen-{effort}",
+      label: "Gemini 4 Hydrogen",
+      efforts: ["low", "medium", "high", "xhigh"],
+      chat: true,
+    },
+    { id: "gpt-oss-120b", label: "GPT-OSS 120B", efforts: [], chat: true },
+  ]);
+});
+
+test("a bracketed name that isn't an effort level stays its own model", () => {
+  assert.deepEqual(parseAgyModels("claude-opus-5-5-thinking\tClaude Opus 5.5 (Thinking)\n"), [
+    {
+      id: "claude-opus-5-5-thinking",
+      label: "Claude Opus 5.5 (Thinking)",
+      efforts: [],
+      chat: true,
+    },
+  ]);
+});
+
+test("OpenAI-compatible lists keep every model and flag the ones that can't chat", () => {
+  const models = parseOpenAiModels({
+    data: [
+      { id: "gpt-6" },
+      { id: "text-embedding-3-large" },
+      { id: "whisper-1" },
+      { id: "gpt-image-2" },
+      { id: "mistral-ocr", capabilities: { completion_chat: false } },
+      { id: "x/flux", name: "Flux", architecture: { output_modalities: ["image"] } },
+      { id: "anthropic/claude-fable-5.2", name: "Anthropic: Claude Fable 5.2" },
+    ],
+  });
+  assert.deepEqual(
+    models.filter((model) => model.chat).map((model) => model.label),
+    ["gpt-6", "Anthropic: Claude Fable 5.2"],
+  );
+  assert.equal(models.length, 7);
+  assert.throws(() => parseOpenAiModels({ error: "nope" }), ModelListError);
+});
+
+test("Gemini models chat only when they generate content and aren't for media", () => {
+  const models = parseGeminiModels({
+    models: [
+      {
+        name: "models/gemini-4-neon",
+        displayName: "Gemini 4 Neon",
+        supportedGenerationMethods: ["generateContent", "countTokens"],
+      },
+      { name: "models/gemini-3-pro-image", supportedGenerationMethods: ["generateContent"] },
+      { name: "models/gemini-embedding-2", supportedGenerationMethods: ["embedContent"] },
+    ],
+  });
+  assert.deepEqual(models, [
+    { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: [], chat: true },
+    { id: "gemini-3-pro-image", label: "gemini-3-pro-image", efforts: [], chat: false },
+    { id: "gemini-embedding-2", label: "gemini-embedding-2", efforts: [], chat: false },
+  ]);
+});
+
+test("Anthropic's list keeps its display names", () => {
+  assert.deepEqual(
+    parseAnthropicModels({ data: [{ id: "claude-opus-5-5", display_name: "Claude Opus 5.5" }] }),
+    [{ id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: [], chat: true }],
+  );
+});
+
+test("the agy lister runs agy models with the backend's command", async () => {
+  const calls: string[][] = [];
+  const lister = modelLister("agy", {
+    run: async (command, args) => {
+      calls.push([command, ...args]);
+      return AGY_OUTPUT;
+    },
+  }) as ModelLister;
+  const models = await lister(makeBackend({ id: "a", adapter: "agy", command: "agy" }), signal);
+  assert.deepEqual(calls, [["agy", "models"]]);
+  assert.equal(models.length, 2);
+});
+
+test("an agy that lists nothing is an error, not an empty account", async () => {
+  const lister = modelLister("agy", { run: async () => "Fetching available models...\n" });
+  await assert.rejects(
+    (lister as ModelLister)(makeBackend({ id: "a", adapter: "agy" }), signal),
+    /listed no models/,
+  );
+});
+
+test("API listers send the key in a header, never the URL", async () => {
+  const seen: { url: string; headers: Record<string, string> }[] = [];
+  const fetchFn = (async (url: string, init: RequestInit) => {
+    seen.push({ url, headers: init.headers as Record<string, string> });
+    const body = url.includes("googleapis")
+      ? { models: [] }
+      : { data: [{ id: "m", display_name: "M" }] };
+    return new Response(JSON.stringify(body), { status: 200 });
+  }) as typeof fetch;
+  const env = { OPENAI_KEY: "sk-test-openai", GEMINI_KEY: "AIza-test", ANTHROPIC_KEY: "sk-ant-x" };
+  const deps = { fetch: fetchFn, env };
+
+  await (modelLister("openai", deps) as ModelLister)(
+    makeBackend({ id: "o", baseUrl: "https://api.example.com/v1/", apiKeyEnv: "OPENAI_KEY" }),
+    signal,
+  );
+  await (modelLister("gemini", deps) as ModelLister)(
+    makeBackend({ id: "g", adapter: "gemini", apiKeyEnv: "GEMINI_KEY" }),
+    signal,
+  );
+  await (modelLister("anthropic", deps) as ModelLister)(
+    makeBackend({ id: "c", adapter: "anthropic", apiKeyEnv: "ANTHROPIC_KEY" }),
+    signal,
+  );
+
+  assert.equal(seen[0]?.url, "https://api.example.com/v1/models");
+  assert.equal(seen[0]?.headers.authorization, "Bearer sk-test-openai");
+  assert.equal(seen[1]?.headers["x-goog-api-key"], "AIza-test");
+  assert.equal(seen[2]?.headers["x-api-key"], "sk-ant-x");
+  for (const { url } of seen) assert.ok(!/sk-|AIza/.test(url));
+});
+
+test("a refused list is an error that names the status but not the key", async () => {
+  const fetchFn = (async () => new Response("no", { status: 401 })) as unknown as typeof fetch;
+  const lister = modelLister("openai", { fetch: fetchFn, env: { K: "sk-secret-123" } });
+  await assert.rejects(
+    (lister as ModelLister)(
+      makeBackend({ id: "o", baseUrl: "https://api.example.com/v1", apiKeyEnv: "K" }),
+      signal,
+    ),
+    (error: Error) => /HTTP 401/.test(error.message) && !error.message.includes("sk-secret"),
+  );
+});
+
+test("CLIs with no list command have no lister", () => {
+  for (const adapter of ["copilot", "codex", "claude-cli"]) {
+    assert.equal(modelLister(adapter), undefined);
+  }
+});
+
+test("ModelLists lists each account once, caches it and keeps it through a failure", async () => {
+  let now = 0;
+  let calls = 0;
+  let fail = false;
+  const listed: ListedModel[] = [{ id: "m-{effort}", label: "M", efforts: ["low"], chat: true }];
+  const lists = new ModelLists(
+    {
+      agy: async () => {
+        calls += 1;
+        if (fail) throw new Error("offline");
+        return listed;
+      },
+    },
+    { ttlMs: 1000, now: () => now },
+  );
+  const a = makeBackend({ id: "a", adapter: "agy", account: "agy" });
+  const b = makeBackend({ id: "b", adapter: "agy", account: "agy" });
+  const other = makeBackend({ id: "c", adapter: "copilot", account: "copilot" });
+
+  await lists.refresh([a, b, other]);
+  assert.equal(calls, 1);
+  assert.deepEqual(lists.get("agy").models, listed);
+  assert.equal(lists.get("copilot").models, null);
+  assert.equal(listsModel(listed, "m-{effort}"), true);
+
+  await lists.refresh([a]);
+  assert.equal(calls, 1, "a fresh list is reused");
+
+  now = 2000;
+  fail = true;
+  await lists.refresh([a]);
+  assert.equal(calls, 2);
+  assert.deepEqual(lists.get("agy").models, listed, "the last list stays");
+  assert.equal(lists.get("agy").error, "offline");
+
+  await lists.refresh([a], true);
+  assert.equal(calls, 3, "force asks again");
+});
+
+test("ModelLists gives up on a provider that doesn't answer in time", async () => {
+  const lists = new ModelLists(
+    {
+      agy: (_backend, abort) =>
+        new Promise((_resolve, reject) =>
+          abort.addEventListener("abort", () => reject(new Error())),
+        ),
+    },
+    { timeoutMs: 10 },
+  );
+  await lists.refresh([makeBackend({ id: "a", adapter: "agy", account: "agy" })]);
+  assert.match(lists.get("agy").error ?? "", /in time/);
+});

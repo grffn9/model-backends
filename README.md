@@ -62,6 +62,7 @@ for await (const event of runWithFallback({
 | `runWithFallback`                                    | Tries backends in order. A limit pauses the account (or one model) until the provider's reset time.                                             |
 | `checkBackend`, `describeProviders`                  | Whether each backend is set up, and how to link each account (key URL, CLI install and sign-in).                                                |
 | `LiveUsage`, `defaultReaders`                        | Reads real usage: Copilot credits, Claude 5-hour and weekly percentages, Codex windows and credits.                                             |
+| `ModelLists`, `defaultListers`                       | The models each account can use, from the provider: `agy models`, and the OpenAI-compatible, Gemini and Anthropic models endpoints.             |
 | `UsageLedger`                                        | SQLite (`node:sqlite`) record of calls, caps you set and cooldowns. It never stores prompt text.                                                |
 | `withoutSecrets`                                     | Strips API keys and OAuth client secrets from a child process environment, so a subscription CLI is never billed as API.                        |
 | `BackendError`                                       | Every failure has a `kind`: `rate_limit`, `auth`, `unavailable`, `timeout`, `bad_request`, `refused` or `cancelled`.                            |
