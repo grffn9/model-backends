@@ -4,9 +4,9 @@
  * (Claude Code, Copilot, Codex) have no command that lists models, so they have no lister.
  */
 import crossSpawn from "cross-spawn";
+import { childEnv } from "./adapters/cli.ts";
 import { claudeCredential } from "./claude-auth.ts";
 import { EFFORT_SLOT } from "./effort.ts";
-import { withoutSecrets } from "./secret-env.ts";
 import { EFFORTS } from "./types.ts";
 import type { Backend, Effort } from "./types.ts";
 
@@ -44,8 +44,13 @@ export class ModelListError extends Error {
 export interface ListerDeps {
   fetch?: typeof fetch;
   env?: Env;
-  /** Runs a command and resolves to its output; rejects if it fails. */
-  run?: (command: string, args: string[], signal: AbortSignal) => Promise<string>;
+  /** Runs a command in the given environment and resolves to its output; rejects if it fails. */
+  run?: (
+    command: string,
+    args: string[],
+    signal: AbortSignal,
+    env: Record<string, string>,
+  ) => Promise<string>;
 }
 
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
@@ -85,9 +90,11 @@ export function parseAgyModels(output: string): ListedModel[] {
   return [...byId.values()];
 }
 
-/** Ids of models that don't chat: embeddings, speech, images, moderation and the like. */
-const NOT_CHAT =
-  /(embed|whisper|tts|transcribe|dall-e|moderation|rerank|speech|audio|realtime|guard|image|imagen|veo|lyria|davinci|babbage|aqa|computer-use)/i;
+/** Ids of models that never chat: embeddings, speech, video, moderation and the like. */
+const MEDIA_ONLY =
+  /(embed|whisper|tts|transcribe|dall-e|moderation|rerank|speech|audio|realtime|guard|imagen|veo|lyria|davinci|babbage|aqa|computer-use)/i;
+/** An image model, which on an OpenAI-compatible host usually returns only images. */
+const IMAGE = /image/i;
 
 interface OpenAiModel {
   id?: unknown;
@@ -101,6 +108,19 @@ interface OpenAiModel {
 const nameOr = (name: unknown, id: string) =>
   typeof name === "string" && name.trim() ? name.trim() : id;
 
+/**
+ * Whether an OpenAI-compatible model chats. What the provider says about it wins: Mistral's
+ * completion_chat, then OpenRouter's output modalities. Only without either is the id judged.
+ */
+function openAiChat(raw: OpenAiModel & { id: string }): boolean {
+  const chat = raw.capabilities?.completion_chat;
+  if (chat === false) return false;
+  const outputs = raw.architecture?.output_modalities;
+  if (Array.isArray(outputs)) return outputs.includes("text");
+  if (chat === true) return true;
+  return !MEDIA_ONLY.test(raw.id) && !IMAGE.test(raw.id);
+}
+
 /** An OpenAI-compatible /models list. */
 export function parseOpenAiModels(body: unknown): ListedModel[] {
   const data = (body as { data?: unknown } | null)?.data;
@@ -108,17 +128,21 @@ export function parseOpenAiModels(body: unknown): ListedModel[] {
   const models: ListedModel[] = [];
   for (const raw of data as OpenAiModel[]) {
     if (typeof raw?.id !== "string" || !raw.id) continue;
-    const outputs = raw.architecture?.output_modalities;
-    const chat =
-      !NOT_CHAT.test(raw.id) &&
-      !(Array.isArray(outputs) && !outputs.includes("text")) &&
-      raw.capabilities?.completion_chat !== false;
-    models.push({ id: raw.id, label: nameOr(raw.name, raw.id), efforts: [], chat });
+    const model = raw as OpenAiModel & { id: string };
+    models.push({
+      id: model.id,
+      label: nameOr(model.name, model.id),
+      efforts: [],
+      chat: openAiChat(model),
+    });
   }
   return models;
 }
 
-/** The Gemini API's model list. Models that can't generate content don't chat. */
+/**
+ * The Gemini API's model list. Models that can't generate content don't chat. Gemini's image
+ * models, such as gemini-3-pro-image, answer in text as well, so they chat.
+ */
 export function parseGeminiModels(body: unknown): ListedModel[] {
   const list = (body as { models?: unknown } | null)?.models;
   if (!Array.isArray(list)) throw new ModelListError("Gemini sent no model list");
@@ -132,7 +156,7 @@ export function parseGeminiModels(body: unknown): ListedModel[] {
     const id = raw.name.replace(/^models\//, "");
     const methods = raw.supportedGenerationMethods;
     const chat =
-      Array.isArray(methods) && methods.includes("generateContent") && !NOT_CHAT.test(id);
+      Array.isArray(methods) && methods.includes("generateContent") && !MEDIA_ONLY.test(id);
     models.push({ id, label: nameOr(raw.displayName, id), efforts: [], chat });
   }
   return models;
@@ -150,11 +174,16 @@ export function parseAnthropicModels(body: unknown): ListedModel[] {
   return models;
 }
 
-/** Runs a CLI with no keys or tokens in its environment, as every CLI spawn here does. */
-function runCommand(command: string, args: string[], signal: AbortSignal): Promise<string> {
+/** Runs a CLI in the environment it is given, which childEnv has already stripped of keys. */
+function runCommand(
+  command: string,
+  args: string[],
+  signal: AbortSignal,
+  env: Record<string, string>,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = crossSpawn(command, args, {
-      env: withoutSecrets(process.env),
+      env,
       signal,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -213,7 +242,10 @@ export function modelLister(adapter: string, deps: ListerDeps = {}): ModelLister
   switch (adapter) {
     case "agy":
       return async (backend, signal) => {
-        const models = parseAgyModels(await run(backend.command ?? "agy", ["models"], signal));
+        // The same environment a prompt to this backend gets: its env, its own sign-in, no keys.
+        const childEnvironment = childEnv(backend, env);
+        const output = await run(backend.command ?? "agy", ["models"], signal, childEnvironment);
+        const models = parseAgyModels(output);
         if (!models.length) {
           throw new ModelListError("agy listed no models. Run agy once to check its sign-in");
         }
@@ -330,10 +362,18 @@ export class ModelLists {
     entry.attemptedAt = now;
     this.entries.set(backend.account, entry);
 
+    // The deadline rejects on its own, so a lister that ignores the abort can't hold refresh up.
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    timer.unref();
-    entry.pending = lister(backend, controller.signal)
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        // Rejected before the abort, so this message wins over the lister's own abort error.
+        reject(new ModelListError("The provider did not list its models in time"));
+        controller.abort();
+      }, this.timeoutMs);
+      timer.unref();
+    });
+    entry.pending = Promise.race([lister(backend, controller.signal), deadline])
       .then(
         (models) => {
           entry.models = models;
@@ -341,11 +381,7 @@ export class ModelLists {
           entry.error = null;
         },
         (error: unknown) => {
-          entry.error = controller.signal.aborted
-            ? "The provider did not list its models in time"
-            : error instanceof Error
-              ? error.message
-              : "Could not list models";
+          entry.error = error instanceof Error ? error.message : "Could not list models";
         },
       )
       .finally(() => {
@@ -362,7 +398,16 @@ export class ModelLists {
   }
 }
 
-/** Whether a listed model is the one a backend runs: the same id, {effort} slot and all. */
+/**
+ * Whether a backend's model is listed: the same id, {effort} slot and all, or one effort level
+ * of a listed model with a slot, such as "gemini-4-hydrogen-low" for a listed
+ * "gemini-4-hydrogen-{effort}" with low among its efforts.
+ */
 export function listsModel(models: ListedModel[], model: string): boolean {
-  return models.some((listed) => listed.id === model);
+  return models.some(
+    (listed) =>
+      listed.id === model ||
+      (listed.id.includes(EFFORT_SLOT) &&
+        listed.efforts.some((level) => listed.id.replaceAll(EFFORT_SLOT, level) === model)),
+  );
 }

@@ -59,17 +59,28 @@ test("OpenAI-compatible lists keep every model and flag the ones that can't chat
       { id: "mistral-ocr", capabilities: { completion_chat: false } },
       { id: "x/flux", name: "Flux", architecture: { output_modalities: ["image"] } },
       { id: "anthropic/claude-fable-5.2", name: "Anthropic: Claude Fable 5.2" },
+      {
+        id: "google/gemini-3-pro-image",
+        name: "Gemini 3 Pro Image",
+        architecture: { output_modalities: ["image", "text"] },
+      },
+      { id: "pixtral-image-chat", capabilities: { completion_chat: true } },
+      {
+        id: "chat-off",
+        capabilities: { completion_chat: false },
+        architecture: { output_modalities: ["text"] },
+      },
     ],
   });
   assert.deepEqual(
     models.filter((model) => model.chat).map((model) => model.label),
-    ["gpt-6", "Anthropic: Claude Fable 5.2"],
+    ["gpt-6", "Anthropic: Claude Fable 5.2", "Gemini 3 Pro Image", "pixtral-image-chat"],
   );
-  assert.equal(models.length, 7);
+  assert.equal(models.length, 10);
   assert.throws(() => parseOpenAiModels({ error: "nope" }), ModelListError);
 });
 
-test("Gemini models chat only when they generate content and aren't for media", () => {
+test("Gemini models chat when they generate content, image models included", () => {
   const models = parseGeminiModels({
     models: [
       {
@@ -79,12 +90,14 @@ test("Gemini models chat only when they generate content and aren't for media", 
       },
       { name: "models/gemini-3-pro-image", supportedGenerationMethods: ["generateContent"] },
       { name: "models/gemini-embedding-2", supportedGenerationMethods: ["embedContent"] },
+      { name: "models/gemini-3-flash-tts", supportedGenerationMethods: ["generateContent"] },
     ],
   });
   assert.deepEqual(models, [
     { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: [], chat: true },
-    { id: "gemini-3-pro-image", label: "gemini-3-pro-image", efforts: [], chat: false },
+    { id: "gemini-3-pro-image", label: "gemini-3-pro-image", efforts: [], chat: true },
     { id: "gemini-embedding-2", label: "gemini-embedding-2", efforts: [], chat: false },
+    { id: "gemini-3-flash-tts", label: "gemini-3-flash-tts", efforts: [], chat: false },
   ]);
 });
 
@@ -106,6 +119,30 @@ test("the agy lister runs agy models with the backend's command", async () => {
   const models = await lister(makeBackend({ id: "a", adapter: "agy", command: "agy" }), signal);
   assert.deepEqual(calls, [["agy", "models"]]);
   assert.equal(models.length, 2);
+});
+
+test("agy lists in the backend's own environment, without keys", async () => {
+  let seen: Record<string, string> = {};
+  const lister = modelLister("agy", {
+    env: { PATH: "/bin", GEMINI_API_KEY: "AIza-secret", AGY_HOME: "host" },
+    run: async (_command, _args, _signal, env) => {
+      seen = env;
+      return AGY_OUTPUT;
+    },
+  }) as ModelLister;
+  await lister(
+    makeBackend({
+      id: "a",
+      adapter: "agy",
+      env: { AGY_PROFILE: "work" },
+      login: { AGY_HOME: "/home/me/.agy-work" },
+    }),
+    signal,
+  );
+  assert.equal(seen.PATH, "/bin");
+  assert.equal(seen.AGY_PROFILE, "work");
+  assert.equal(seen.AGY_HOME, "/home/me/.agy-work");
+  assert.equal(seen.GEMINI_API_KEY, undefined);
 });
 
 test("an agy that lists nothing is an error, not an empty account", async () => {
@@ -203,6 +240,34 @@ test("ModelLists lists each account once, caches it and keeps it through a failu
 
   await lists.refresh([a], true);
   assert.equal(calls, 3, "force asks again");
+});
+
+test("a lister that ignores the abort still lets refresh finish, and a forced retry run", async () => {
+  let calls = 0;
+  const lists = new ModelLists(
+    {
+      agy: () => {
+        calls += 1;
+        return new Promise(() => {});
+      },
+    },
+    { timeoutMs: 10 },
+  );
+  const backend = makeBackend({ id: "a", adapter: "agy", account: "agy" });
+  await lists.refresh([backend]);
+  assert.match(lists.get("agy").error ?? "", /in time/);
+  await lists.refresh([backend], true);
+  assert.equal(calls, 2);
+});
+
+test("a backend's concrete effort id counts as listed, an unlisted level doesn't", () => {
+  const listed: ListedModel[] = [
+    { id: "gemini-4-hydrogen-{effort}", label: "H", efforts: ["low", "high"], chat: true },
+  ];
+  assert.equal(listsModel(listed, "gemini-4-hydrogen-{effort}"), true);
+  assert.equal(listsModel(listed, "gemini-4-hydrogen-low"), true);
+  assert.equal(listsModel(listed, "gemini-4-hydrogen-xhigh"), false);
+  assert.equal(listsModel(listed, "gemini-4-neon-low"), false);
 });
 
 test("ModelLists gives up on a provider that doesn't answer in time", async () => {
