@@ -89,6 +89,24 @@ export {
   providerHeadroom,
 } from "./live-usage.ts";
 export type { LiveReader, LiveReading, LiveUsageOptions, ReaderDeps } from "./live-usage.ts";
+export {
+  ModelListError,
+  ModelLists,
+  defaultListers,
+  listsModel,
+  modelLister,
+  parseAgyModels,
+  parseAnthropicModels,
+  parseGeminiModels,
+  parseOpenAiModels,
+} from "./models.ts";
+export type {
+  ListedModel,
+  ListerDeps,
+  ModelList,
+  ModelLister,
+  ModelListsOptions,
+} from "./models.ts";
 export { runWithFallback } from "./fallback.ts";
 export type { FallbackOptions, RunEvent } from "./fallback.ts";
 export { defaultAdapters } from "./adapters/index.ts";
