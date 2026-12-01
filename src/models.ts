@@ -23,6 +23,11 @@ export interface ListedModel {
   label: string;
   /** The effort levels the provider lists for it, lowest first. Empty when it lists none. */
   efforts: Effort[];
+  /**
+   * Whether it answers chat: false for embeddings, speech, image generators, moderation and the
+   * like, judged from what the provider says about it and, failing that, its id.
+   */
+  chat: boolean;
 }
 
 /** Lists what one account can use, reached through one of its backends. */
@@ -62,11 +67,16 @@ export function parseAgyModels(output: string): ListedModel[] {
     const level = named?.[2]?.toLowerCase() as Effort | undefined;
     if (named && level && EFFORTS.includes(level) && id.toLowerCase().endsWith(`-${level}`)) {
       const slotted = `${id.slice(0, -level.length - 1)}-${EFFORT_SLOT}`;
-      const entry = byId.get(slotted) ?? { id: slotted, label: named[1] as string, efforts: [] };
+      const entry = byId.get(slotted) ?? {
+        id: slotted,
+        label: named[1] as string,
+        efforts: [],
+        chat: true,
+      };
       if (!entry.efforts.includes(level)) entry.efforts.push(level);
       byId.set(slotted, entry);
     } else if (!byId.has(id)) {
-      byId.set(id, { id, label, efforts: [] });
+      byId.set(id, { id, label, efforts: [], chat: true });
     }
   }
   for (const entry of byId.values()) {
@@ -88,23 +98,27 @@ interface OpenAiModel {
   capabilities?: { completion_chat?: unknown };
 }
 
-/** An OpenAI-compatible /models list, without the models that can't chat. */
+const nameOr = (name: unknown, id: string) =>
+  typeof name === "string" && name.trim() ? name.trim() : id;
+
+/** An OpenAI-compatible /models list. */
 export function parseOpenAiModels(body: unknown): ListedModel[] {
   const data = (body as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) throw new ModelListError("The provider sent no model list");
   const models: ListedModel[] = [];
   for (const raw of data as OpenAiModel[]) {
-    if (typeof raw?.id !== "string" || !raw.id || NOT_CHAT.test(raw.id)) continue;
+    if (typeof raw?.id !== "string" || !raw.id) continue;
     const outputs = raw.architecture?.output_modalities;
-    if (Array.isArray(outputs) && !outputs.includes("text")) continue;
-    if (raw.capabilities?.completion_chat === false) continue;
-    const label = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : raw.id;
-    models.push({ id: raw.id, label, efforts: [] });
+    const chat =
+      !NOT_CHAT.test(raw.id) &&
+      !(Array.isArray(outputs) && !outputs.includes("text")) &&
+      raw.capabilities?.completion_chat !== false;
+    models.push({ id: raw.id, label: nameOr(raw.name, raw.id), efforts: [], chat });
   }
   return models;
 }
 
-/** The Gemini API's model list: the models that generate content and aren't for media. */
+/** The Gemini API's model list. Models that can't generate content don't chat. */
 export function parseGeminiModels(body: unknown): ListedModel[] {
   const list = (body as { models?: unknown } | null)?.models;
   if (!Array.isArray(list)) throw new ModelListError("Gemini sent no model list");
@@ -117,27 +131,21 @@ export function parseGeminiModels(body: unknown): ListedModel[] {
     if (typeof raw?.name !== "string") continue;
     const id = raw.name.replace(/^models\//, "");
     const methods = raw.supportedGenerationMethods;
-    if (!Array.isArray(methods) || !methods.includes("generateContent")) continue;
-    if (NOT_CHAT.test(id)) continue;
-    const label =
-      typeof raw.displayName === "string" && raw.displayName.trim() ? raw.displayName.trim() : id;
-    models.push({ id, label, efforts: [] });
+    const chat =
+      Array.isArray(methods) && methods.includes("generateContent") && !NOT_CHAT.test(id);
+    models.push({ id, label: nameOr(raw.displayName, id), efforts: [], chat });
   }
   return models;
 }
 
-/** Anthropic's model list. */
+/** Anthropic's model list. Every Claude model chats. */
 export function parseAnthropicModels(body: unknown): ListedModel[] {
   const data = (body as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) throw new ModelListError("Anthropic sent no model list");
   const models: ListedModel[] = [];
   for (const raw of data as { id?: unknown; display_name?: unknown }[]) {
     if (typeof raw?.id !== "string" || !raw.id) continue;
-    const label =
-      typeof raw.display_name === "string" && raw.display_name.trim()
-        ? raw.display_name.trim()
-        : raw.id;
-    models.push({ id: raw.id, label, efforts: [] });
+    models.push({ id: raw.id, label: nameOr(raw.display_name, raw.id), efforts: [], chat: true });
   }
   return models;
 }

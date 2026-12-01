@@ -32,18 +32,24 @@ test("agy's effort variants collapse into one model with an {effort} slot", () =
       id: "gemini-4-hydrogen-{effort}",
       label: "Gemini 4 Hydrogen",
       efforts: ["low", "medium", "high", "xhigh"],
+      chat: true,
     },
-    { id: "gpt-oss-120b", label: "GPT-OSS 120B", efforts: [] },
+    { id: "gpt-oss-120b", label: "GPT-OSS 120B", efforts: [], chat: true },
   ]);
 });
 
 test("a bracketed name that isn't an effort level stays its own model", () => {
   assert.deepEqual(parseAgyModels("claude-opus-5-5-thinking\tClaude Opus 5.5 (Thinking)\n"), [
-    { id: "claude-opus-5-5-thinking", label: "Claude Opus 5.5 (Thinking)", efforts: [] },
+    {
+      id: "claude-opus-5-5-thinking",
+      label: "Claude Opus 5.5 (Thinking)",
+      efforts: [],
+      chat: true,
+    },
   ]);
 });
 
-test("OpenAI-compatible lists drop models that can't chat", () => {
+test("OpenAI-compatible lists keep every model and flag the ones that can't chat", () => {
   const models = parseOpenAiModels({
     data: [
       { id: "gpt-6" },
@@ -55,14 +61,15 @@ test("OpenAI-compatible lists drop models that can't chat", () => {
       { id: "anthropic/claude-fable-5.2", name: "Anthropic: Claude Fable 5.2" },
     ],
   });
-  assert.deepEqual(models, [
-    { id: "gpt-6", label: "gpt-6", efforts: [] },
-    { id: "anthropic/claude-fable-5.2", label: "Anthropic: Claude Fable 5.2", efforts: [] },
-  ]);
+  assert.deepEqual(
+    models.filter((model) => model.chat).map((model) => model.label),
+    ["gpt-6", "Anthropic: Claude Fable 5.2"],
+  );
+  assert.equal(models.length, 7);
   assert.throws(() => parseOpenAiModels({ error: "nope" }), ModelListError);
 });
 
-test("Gemini lists only models that generate content", () => {
+test("Gemini models chat only when they generate content and aren't for media", () => {
   const models = parseGeminiModels({
     models: [
       {
@@ -70,17 +77,21 @@ test("Gemini lists only models that generate content", () => {
         displayName: "Gemini 4 Neon",
         supportedGenerationMethods: ["generateContent", "countTokens"],
       },
+      { name: "models/gemini-3-pro-image", supportedGenerationMethods: ["generateContent"] },
       { name: "models/gemini-embedding-2", supportedGenerationMethods: ["embedContent"] },
-      { name: "models/imagen-5", supportedGenerationMethods: ["predict"] },
     ],
   });
-  assert.deepEqual(models, [{ id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: [] }]);
+  assert.deepEqual(models, [
+    { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: [], chat: true },
+    { id: "gemini-3-pro-image", label: "gemini-3-pro-image", efforts: [], chat: false },
+    { id: "gemini-embedding-2", label: "gemini-embedding-2", efforts: [], chat: false },
+  ]);
 });
 
 test("Anthropic's list keeps its display names", () => {
   assert.deepEqual(
     parseAnthropicModels({ data: [{ id: "claude-opus-5-5", display_name: "Claude Opus 5.5" }] }),
-    [{ id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: [] }],
+    [{ id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: [], chat: true }],
   );
 });
 
@@ -159,7 +170,7 @@ test("ModelLists lists each account once, caches it and keeps it through a failu
   let now = 0;
   let calls = 0;
   let fail = false;
-  const listed: ListedModel[] = [{ id: "m-{effort}", label: "M", efforts: ["low"] }];
+  const listed: ListedModel[] = [{ id: "m-{effort}", label: "M", efforts: ["low"], chat: true }];
   const lists = new ModelLists(
     {
       agy: async () => {
