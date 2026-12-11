@@ -187,3 +187,43 @@ test("usage is priced and recorded without the prompt", async () => {
   assert.equal(call?.usd, 7);
   assert.ok(!JSON.stringify(call).includes("hi"));
 });
+
+test("a cancelled call is recorded with the last usage it reported, not the sum", async () => {
+  const ledger = new UsageLedger(":memory:");
+  const adapter: Adapter = async function* () {
+    yield { type: "usage", inputTokens: 1_000_000, outputTokens: 1 };
+    yield { type: "usage", inputTokens: 1_000_000, outputTokens: 500_000 };
+    throw new BackendError("cancelled", "Request cancelled");
+  };
+  await assert.rejects(
+    run({
+      backends: [makeBackend({ id: "a", price: { input: 2, output: 10 } })],
+      adapters: { openai: adapter },
+      ledger,
+    }),
+    (error: BackendError) => error.kind === "cancelled",
+  );
+  const [call] = ledger.recent();
+  assert.equal(call?.status, "cancelled");
+  assert.equal(call?.outputTokens, 500_000);
+  assert.equal(call?.usd, 7);
+});
+
+test("usage reported before any output does not mark a fallback as a restart", async () => {
+  const down: Adapter = async function* () {
+    yield { type: "usage", inputTokens: 5, outputTokens: 0 };
+    throw new BackendError("unavailable", "down");
+  };
+  const events = await run({
+    backends: [makeBackend({ id: "a" }), makeBackend({ id: "b" })],
+    adapters: {
+      openai: (backend, input) =>
+        backend.id === "a" ? down(backend, input) : replies("ok")(input),
+    },
+  });
+  const fallback = events.find((event) => event.type === "fallback");
+  assert.equal(fallback?.type === "fallback" && fallback.restart, false);
+  const done = events.at(-1);
+  // The backend that answered reported none, so it must not inherit the failed one's.
+  assert.equal(done?.type === "done" && done.inputTokens, 0);
+});
