@@ -3,7 +3,7 @@ import { WorkloadIdentityError } from "@anthropic-ai/sdk/lib/credentials/types";
 import { claudeCredential } from "../claude-auth.ts";
 import { applyEffort } from "../effort.ts";
 import { BackendError } from "../types.ts";
-import type { Adapter, Effort, GenerateInput } from "../types.ts";
+import type { Adapter, Effort, GenerateInput, OutputEvent } from "../types.ts";
 import { parseRetryAfter } from "./http.ts";
 
 const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
@@ -16,6 +16,45 @@ const isClaudeEffort = (effort: Effort): effort is ClaudeEffort =>
 
 /** Models that accept the server-side refusal fallback. */
 const HAS_SERVER_FALLBACK = /^claude-(opus-5(-5)?|sonnet-5-5|fable-5-[12])$/;
+
+/**
+ * Refusal categories billed even when Claude declines before any output. In any other, the reply
+ * reports its tokens but isn't billed for them.
+ * https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback#how-refusals-are-billed
+ */
+const BILLED_REFUSALS: ReadonlySet<string> = new Set([
+  "bio",
+  "frontier_llm",
+  "reasoning_extraction",
+]);
+
+type Counts = Pick<
+  Anthropic.Beta.BetaUsage,
+  "input_tokens" | "cache_read_input_tokens" | "cache_creation_input_tokens" | "output_tokens"
+>;
+
+/** Merges a message_delta's counts, which are running totals, leaving out any it doesn't have. */
+function addCounts(counts: Counts | null, delta: Anthropic.Beta.BetaMessageDeltaUsage): Counts {
+  return {
+    input_tokens: delta.input_tokens ?? counts?.input_tokens ?? 0,
+    cache_read_input_tokens:
+      delta.cache_read_input_tokens ?? counts?.cache_read_input_tokens ?? null,
+    cache_creation_input_tokens:
+      delta.cache_creation_input_tokens ?? counts?.cache_creation_input_tokens ?? null,
+    output_tokens: delta.output_tokens,
+  };
+}
+
+function usageEvent(counts: Counts): OutputEvent {
+  return {
+    type: "usage",
+    inputTokens:
+      counts.input_tokens +
+      (counts.cache_read_input_tokens ?? 0) +
+      (counts.cache_creation_input_tokens ?? 0),
+    outputTokens: counts.output_tokens,
+  };
+}
 
 export function buildMessages({
   messages,
@@ -114,23 +153,26 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
       },
       { signal: input.signal },
     );
+    // Usage goes out as it arrives, so a caller that cancels still has what was reported by then.
+    let counts: Counts | null = null;
     for await (const event of stream) {
-      if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
+      if (event.type === "message_start") {
+        counts = event.message.usage;
+        yield usageEvent(counts);
+      } else if (event.type === "message_delta") {
+        counts = addCounts(counts, event.usage);
+        yield usageEvent(counts);
+      } else if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
         yield { type: "text", text: event.delta.text };
       }
     }
     const final = await stream.finalMessage();
     if (final.stop_reason === "refusal") {
+      if (!final.content.length && !BILLED_REFUSALS.has(final.stop_details?.category ?? "")) {
+        yield { type: "usage", inputTokens: 0, outputTokens: 0 };
+      }
       throw new BackendError("refused", "Claude declined this request");
     }
-    yield {
-      type: "usage",
-      inputTokens:
-        final.usage.input_tokens +
-        (final.usage.cache_read_input_tokens ?? 0) +
-        (final.usage.cache_creation_input_tokens ?? 0),
-      outputTokens: final.usage.output_tokens,
-    };
   } catch (error) {
     const failure = toBackendError(error);
     if (credential.type === "sign-in" && failure.kind === "auth") {

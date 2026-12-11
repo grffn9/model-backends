@@ -17,7 +17,14 @@ import { geminiAdapter } from "../src/adapters/gemini.ts";
 import { errorFromStatus, parseRetryAfter, readSse } from "../src/adapters/http.ts";
 import { openaiAdapter } from "../src/adapters/openai.ts";
 import { BackendError } from "../src/types.ts";
-import type { Adapter, Backend, Effort, GenerateInput, OutputEvent } from "../src/types.ts";
+import type {
+  Adapter,
+  Backend,
+  Effort,
+  FailureKind,
+  GenerateInput,
+  OutputEvent,
+} from "../src/types.ts";
 import { antFolder, makeBackend, removeAntFolders } from "./helpers.ts";
 
 const realFetch = globalThis.fetch;
@@ -46,6 +53,52 @@ async function drain(adapter: Adapter, backend: Backend, request = input()) {
   for await (const event of adapter(backend, request)) events.push(event);
   return events;
 }
+
+/** Runs an adapter that fails, and returns what it sent before it did. */
+async function drainFailing(adapter: Adapter, backend: Backend, kind: FailureKind) {
+  const events: OutputEvent[] = [];
+  await assert.rejects(
+    async () => {
+      for await (const event of adapter(backend, input())) events.push(event);
+    },
+    (error: BackendError) => error.kind === kind,
+  );
+  return events;
+}
+
+/** Runs an adapter and cancels it at the first usage it reports. */
+async function cancelAtUsage(adapter: Adapter, backend: Backend) {
+  const controller = new AbortController();
+  const events: OutputEvent[] = [];
+  await assert.rejects(
+    async () => {
+      for await (const event of adapter(backend, input({ signal: controller.signal }))) {
+        events.push(event);
+        if (event.type === "usage") controller.abort();
+      }
+    },
+    (error: BackendError) => error.kind === "cancelled",
+  );
+  return events;
+}
+
+/** Stands in for an API that sends the start of a reply, then nothing until it is cancelled. */
+function fakeHangingApi(start: string): void {
+  globalThis.fetch = (async (_url: string, init: RequestInit) =>
+    new Response(
+      new ReadableStream({
+        start(stream) {
+          stream.enqueue(new TextEncoder().encode(start));
+          init.signal?.addEventListener("abort", () =>
+            stream.error(new DOMException("This operation was aborted", "AbortError")),
+          );
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    )) as typeof fetch;
+}
+
+const usageOf = (events: OutputEvent[]) => events.filter((event) => event.type === "usage");
 
 const textOf = (events: OutputEvent[]) =>
   events.map((event) => (event.type === "text" ? event.text : "")).join("");
@@ -501,7 +554,7 @@ test("Gemini adapter sends attachments and returns images", async () => {
             },
           },
         ],
-        usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5 },
+        usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5, thoughtsTokenCount: 6 },
       }),
     ]);
   }) as typeof fetch;
@@ -514,7 +567,8 @@ test("Gemini adapter sends attachments and returns images", async () => {
   );
   assert.equal(textOf(events), "Here");
   assert.ok(events.some((event) => event.type === "image" && event.data === "AAAA"));
-  assert.deepEqual(events.at(-1), { type: "usage", inputTokens: 4, outputTokens: 5 });
+  // Thinking is billed as output, which candidatesTokenCount leaves it out of.
+  assert.deepEqual(usageOf(events), [{ type: "usage", inputTokens: 4, outputTokens: 11 }]);
   assert.deepEqual(body?.contents[0]?.parts[0], {
     inlineData: { mimeType: "image/png", data: "BBBB" },
   });
@@ -533,35 +587,134 @@ test("Gemini safety blocks are refusals", async () => {
   );
 });
 
-const CLAUDE_STREAM = [
-  {
-    type: "message_start",
-    message: {
-      id: "msg_1",
-      type: "message",
-      role: "assistant",
-      model: "claude-haiku-5-5",
-      content: [],
-      stop_reason: null,
-      stop_sequence: null,
-      usage: { input_tokens: 3, output_tokens: 1 },
-    },
+const geminiBackend = makeBackend({ id: "g", adapter: "gemini", apiKeyEnv: "TEST_KEY" });
+
+/** One chunk of a Gemini reply. */
+const geminiChunk = (
+  text: string,
+  usageMetadata?: Record<string, number>,
+  finishReason?: string,
+): string =>
+  JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason }], usageMetadata });
+
+test(
+  "a cancelled Gemini call keeps the usage its chunks had reported",
+  { timeout: 5_000 },
+  async () => {
+    process.env.TEST_KEY = "key";
+    const chunk = geminiChunk("Hel", {
+      promptTokenCount: 4,
+      candidatesTokenCount: 1,
+      thoughtsTokenCount: 30,
+    });
+    fakeHangingApi(`data: ${chunk}\n\n`);
+    const events = await cancelAtUsage(geminiAdapter, geminiBackend);
+    assert.deepEqual(usageOf(events), [{ type: "usage", inputTokens: 4, outputTokens: 31 }]);
   },
+);
+
+test("Gemini usage is a running total, kept when a chunk leaves a count out", async () => {
+  process.env.TEST_KEY = "key";
+  globalThis.fetch = (async () =>
+    sseResponse([
+      geminiChunk("Hel", { promptTokenCount: 4, thoughtsTokenCount: 30 }),
+      geminiChunk("lo"),
+      geminiChunk("!", { promptTokenCount: 4, candidatesTokenCount: 3 }, "STOP"),
+    ])) as unknown as typeof fetch;
+  const events = await drain(geminiAdapter, geminiBackend);
+  assert.equal(textOf(events), "Hello!");
+  assert.deepEqual(usageOf(events), [
+    { type: "usage", inputTokens: 4, outputTokens: 30 },
+    { type: "usage", inputTokens: 4, outputTokens: 33 },
+  ]);
+});
+
+test("a Gemini safety stop reports the prompt and the output before it", async () => {
+  process.env.TEST_KEY = "key";
+  globalThis.fetch = (async () =>
+    sseResponse([
+      geminiChunk("Hel", { promptTokenCount: 4, candidatesTokenCount: 1 }),
+      geminiChunk("lo", { promptTokenCount: 4, candidatesTokenCount: 9 }, "SAFETY"),
+    ])) as unknown as typeof fetch;
+  const events = await drainFailing(geminiAdapter, geminiBackend, "refused");
+  assert.deepEqual(usageOf(events).at(-1), { type: "usage", inputTokens: 4, outputTokens: 1 });
+});
+
+test("a Gemini safety stop in the first chunk reports the prompt alone", async () => {
+  process.env.TEST_KEY = "key";
+  globalThis.fetch = (async () =>
+    sseResponse([
+      geminiChunk("", { promptTokenCount: 4, candidatesTokenCount: 9 }, "SAFETY"),
+    ])) as unknown as typeof fetch;
+  const events = await drainFailing(geminiAdapter, geminiBackend, "refused");
+  assert.deepEqual(events, [{ type: "usage", inputTokens: 4, outputTokens: 0 }]);
+});
+
+test("a prompt Gemini blocks is not billed, so its token counts are not usage", async () => {
+  process.env.TEST_KEY = "key";
+  globalThis.fetch = (async () =>
+    sseResponse([
+      JSON.stringify({
+        promptFeedback: { blockReason: "SAFETY" },
+        usageMetadata: { promptTokenCount: 4 },
+      }),
+    ])) as unknown as typeof fetch;
+  assert.deepEqual(await drainFailing(geminiAdapter, geminiBackend, "refused"), []);
+});
+
+const claudeSse = (events: ({ type: string } & Record<string, unknown>)[]): string =>
+  events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+
+const claudeStart = (usage: Record<string, number>) => ({
+  type: "message_start",
+  message: {
+    id: "msg_1",
+    type: "message",
+    role: "assistant",
+    model: "claude-haiku-5-5",
+    content: [],
+    stop_reason: null,
+    stop_sequence: null,
+    usage,
+  },
+});
+
+const claudeText = (text: string) => [
   { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hi" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
   { type: "content_block_stop", index: 0 },
+];
+
+const claudeRefusal = (category: string | null, usage: Record<string, number>) => [
+  {
+    type: "message_delta",
+    delta: {
+      stop_reason: "refusal",
+      stop_sequence: null,
+      stop_details: { type: "refusal", category, explanation: null },
+    },
+    usage,
+  },
+  { type: "message_stop" },
+];
+
+const CLAUDE_STREAM = claudeSse([
+  claudeStart({ input_tokens: 3, output_tokens: 1 }),
+  ...claudeText("Hi"),
   {
     type: "message_delta",
     delta: { stop_reason: "end_turn", stop_sequence: null },
     usage: { output_tokens: 2 },
   },
   { type: "message_stop" },
-]
-  .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
-  .join("");
+]);
 
 /** Stands in for the Claude API and records the headers and body of each request. */
-function fakeClaudeApi(status = 200, bodies: Record<string, unknown>[] = []): Headers[] {
+function fakeClaudeApi(
+  status = 200,
+  bodies: Record<string, unknown>[] = [],
+  reply = CLAUDE_STREAM,
+): Headers[] {
   const seen: Headers[] = [];
   globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
     seen.push(url instanceof Request ? url.headers : new Headers(init?.headers));
@@ -573,7 +726,7 @@ function fakeClaudeApi(status = 200, bodies: Record<string, unknown>[] = []): He
         { status, headers: { "content-type": "application/json" } },
       );
     }
-    return new Response(CLAUDE_STREAM, { headers: { "content-type": "text/event-stream" } });
+    return new Response(reply, { headers: { "content-type": "text/event-stream" } });
   }) as typeof fetch;
   return seen;
 }
@@ -622,6 +775,77 @@ test("Claude adapter uses the ant sign-in when no key is set", async () => {
   assert.equal(textOf(events), "Hi");
   assert.equal(seen[0]?.get("authorization"), "Bearer signed-in");
   assert.match(seen[0]?.get("anthropic-beta") ?? "", /oauth-2025-04-20/);
+});
+
+test(
+  "a cancelled Claude call keeps the usage reported when it started",
+  { timeout: 5_000 },
+  async () => {
+    process.env.TEST_KEY = "sk-test";
+    fakeHangingApi(
+      claudeSse([
+        claudeStart({
+          input_tokens: 3,
+          cache_read_input_tokens: 20,
+          cache_creation_input_tokens: 100,
+          output_tokens: 1,
+        }),
+      ]),
+    );
+    const events = await cancelAtUsage(anthropicAdapter, claudeBackend);
+    assert.deepEqual(events, [{ type: "usage", inputTokens: 123, outputTokens: 1 }]);
+  },
+);
+
+test("Claude usage is a running total, kept when a message_delta leaves a count out", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const delta = (usage: Record<string, number | null>) => ({
+    type: "message_delta",
+    delta: { stop_reason: "end_turn", stop_sequence: null },
+    usage,
+  });
+  fakeClaudeApi(
+    200,
+    [],
+    claudeSse([
+      claudeStart({ input_tokens: 3, cache_read_input_tokens: 20, output_tokens: 1 }),
+      ...claudeText("Hi"),
+      delta({ input_tokens: null, output_tokens: 5 }),
+      delta({ input_tokens: 10, output_tokens: 8 }),
+      { type: "message_stop" },
+    ]),
+  );
+  const events = await drain(anthropicAdapter, claudeBackend);
+  assert.deepEqual(usageOf(events), [
+    { type: "usage", inputTokens: 23, outputTokens: 1 },
+    { type: "usage", inputTokens: 23, outputTokens: 5 },
+    { type: "usage", inputTokens: 30, outputTokens: 8 },
+  ]);
+});
+
+test("a Claude refusal reports the tokens it is billed for", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const refuse = async (category: string | null, text: string) => {
+    fakeClaudeApi(
+      200,
+      [],
+      claudeSse([
+        claudeStart({ input_tokens: 412, output_tokens: 0 }),
+        ...(text ? claudeText(text) : []),
+        ...claudeRefusal(category, { output_tokens: text ? 7 : 0 }),
+      ]),
+    );
+    return usageOf(await drainFailing(anthropicAdapter, claudeBackend, "refused")).at(-1);
+  };
+  // Partway through, every refusal is billed. Before any output, only some categories are.
+  assert.deepEqual(await refuse("cyber", "Hi"), {
+    type: "usage",
+    inputTokens: 412,
+    outputTokens: 7,
+  });
+  assert.deepEqual(await refuse("bio", ""), { type: "usage", inputTokens: 412, outputTokens: 0 });
+  assert.deepEqual(await refuse("cyber", ""), { type: "usage", inputTokens: 0, outputTokens: 0 });
+  assert.deepEqual(await refuse(null, ""), { type: "usage", inputTokens: 0, outputTokens: 0 });
 });
 
 test("Claude adapter asks for a fresh ant login when the sign-in is rejected", async () => {

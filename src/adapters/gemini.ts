@@ -11,10 +11,17 @@ interface Part {
   inlineData?: { mimeType: string; data: string };
 }
 
+/** Running totals for the call. candidatesTokenCount leaves out thinking, billed as output. */
+interface UsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+}
+
 interface StreamChunk {
   candidates?: { content?: { parts?: Part[] }; finishReason?: string }[];
   promptFeedback?: { blockReason?: string };
-  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+  usageMetadata?: UsageMetadata;
   error?: { message?: string };
 }
 
@@ -62,16 +69,30 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
       );
     }
 
-    let usage: { inputTokens: number; outputTokens: number } | null = null;
+    let usage: UsageMetadata = {};
     for await (const payload of readSse(response.body)) {
       const chunk = JSON.parse(payload) as StreamChunk;
       if (chunk.error) {
         throw new BackendError("unavailable", chunk.error.message ?? "Stream error");
       }
       if (chunk.promptFeedback?.blockReason) {
+        // A blocked prompt may come with token counts, but it isn't billed, so they aren't usage.
         throw new BackendError("refused", `Blocked by Gemini: ${chunk.promptFeedback.blockReason}`);
       }
       const candidate = chunk.candidates?.[0];
+      const unsafe = candidate?.finishReason === "SAFETY";
+      if (chunk.usageMetadata) {
+        // A safety stop bills the prompt and the chunks before it, but not its own output.
+        // https://ai.google.dev/gemini-api/docs/billing
+        const { promptTokenCount = usage.promptTokenCount } = chunk.usageMetadata;
+        usage = unsafe ? { ...usage, promptTokenCount } : { ...usage, ...chunk.usageMetadata };
+        // Goes out as it arrives, so a caller that cancels still has what was reported by then.
+        yield {
+          type: "usage",
+          inputTokens: usage.promptTokenCount ?? 0,
+          outputTokens: (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0),
+        };
+      }
       for (const part of candidate?.content?.parts ?? []) {
         if (part.thought) continue;
         if (part.text) yield { type: "text", text: part.text };
@@ -79,17 +100,10 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
           yield { type: "image", mime: part.inlineData.mimeType, data: part.inlineData.data };
         }
       }
-      if (candidate?.finishReason === "SAFETY") {
+      if (unsafe) {
         throw new BackendError("refused", "Blocked by Gemini safety filters");
       }
-      if (chunk.usageMetadata) {
-        usage = {
-          inputTokens: chunk.usageMetadata.promptTokenCount ?? 0,
-          outputTokens: chunk.usageMetadata.candidatesTokenCount ?? 0,
-        };
-      }
     }
-    if (usage) yield { type: "usage", ...usage };
   } catch (error) {
     throw errorFromFetch(error, input.signal);
   }

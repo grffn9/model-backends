@@ -134,6 +134,11 @@ export type OutputEvent =
   | StepEvent
   | { type: "text"; text: string }
   | { type: "image"; mime: string; data: string }
+  /**
+   * Tokens used by the call so far, as its provider reports them. A running total that may come
+   * several times, so keep only the last one. After a call is cut off it can be short of what the
+   * provider bills: Claude, for one, reports its thinking only at the end.
+   */
   | { type: "usage"; inputTokens: number; outputTokens: number };
 
 export type Adapter = (backend: Backend, input: GenerateInput) => AsyncIterable<OutputEvent>;
