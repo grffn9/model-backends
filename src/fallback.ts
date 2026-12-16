@@ -10,6 +10,7 @@ import type {
   FailureKind,
   GenerateInput,
   OutputEvent,
+  SessionEvent,
   StepEvent,
 } from "./types.ts";
 import type { UsageLedger } from "./usage.ts";
@@ -31,6 +32,7 @@ export type RunEvent =
       restart: boolean;
     }
   | StepEvent
+  | SessionEvent
   | { type: "text"; text: string }
   | { type: "image"; mime: string; data: string }
   | {
@@ -106,7 +108,7 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
     options.hasCommand ?? ((command) => findCommand(command, env) !== null),
   );
   const signal = options.input.signal ?? new AbortController().signal;
-  const input: GenerateInput = { ...options.input, signal };
+  let input: GenerateInput = { ...options.input, signal };
   let lastError: BackendError | null = null;
 
   for (const backend of options.backends) {
@@ -116,6 +118,7 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
     if (reason || !adapter) {
       const why = reason ?? `No adapter named ${backend.adapter}`;
       yield { type: "skip", backend: backend.id, label: backend.label, reason: why };
+      input = forOtherBackends(input);
       continue;
     }
 
@@ -144,6 +147,7 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
       if (failure.kind === "rate_limit") pause(options, backend, failure, now());
       if (!FALLS_BACK.has(failure.kind)) throw failure;
       lastError = failure;
+      input = forOtherBackends(input);
       yield {
         type: "fallback",
         from: backend.id,
@@ -163,6 +167,14 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
   }
 
   throw lastError ?? new BackendError("unavailable", "No backend is available");
+}
+
+/**
+ * The input for the backends after the first: a session's id belongs to the backend that kept it,
+ * the first one, so another starts a session of its own.
+ */
+function forOtherBackends(input: GenerateInput): GenerateInput {
+  return input.session?.id ? { ...input, session: {} } : input;
 }
 
 function record(
