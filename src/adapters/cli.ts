@@ -156,7 +156,9 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * uses its default output style rather than one the user wrote for chat, loads MCP servers only
  * from `mcpConfig` (the folder's own .mcp.json, or none), and moves the per-folder parts of its
  * system prompt into the first message, so runs in different folders share a prompt cache.
- * Hooks, settings and CLAUDE.md still load. Other CLIs and chats ignore it.
+ * Hooks, settings and CLAUDE.md still load. Copilot drops its built-in MCP servers, such as
+ * GitHub's, and Codex searches the web from OpenAI's cache rather than live pages, which it
+ * otherwise fetches when approvals and the sandbox are off. Antigravity and chats ignore it.
  *
  * An agent given `session` keeps the CLI's session, or carries on the one with its id; chats never
  * keep one. `sessionId` is the session's id when it is known up front: Claude Code and Copilot
@@ -194,6 +196,8 @@ export function buildInvocation(
           ...(agent
             ? ["--allow-all-tools"]
             : ["--no-custom-instructions", "--disable-builtin-mcps", "--available-tools="]),
+          // A run no one reads skips the built-in servers, whose tools ride along on every call.
+          ...(lean ? ["--disable-builtin-mcps"] : []),
           "--model",
           model,
           ...effortArgs("--reasoning-effort"),
@@ -262,6 +266,8 @@ export function buildInvocation(
                 "--ignore-user-config",
                 "--ignore-rules",
               ]),
+          // Without a sandbox, search defaults to live pages: slower, and open to injection.
+          ...(lean ? ["-c", "web_search=cached"] : []),
           // Standard speed: some models default to Fast, which spends credits twice as fast.
           "-c",
           "service_tier=default",
