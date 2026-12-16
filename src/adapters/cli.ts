@@ -1,14 +1,15 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { spawn as nodeSpawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
 import { withoutSecrets } from "../secret-env.ts";
-import { AgentStream } from "./agent-stream.ts";
+import { AgentStream, parseCopilotUsage } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
-import type { Adapter, Backend, ChatMessage, Effort } from "../types.ts";
+import type { Adapter, Backend, ChatMessage, Effort, TokenUsage } from "../types.ts";
 
 /**
  * The longest prompt passed as an argument. Windows caps a whole command line at 32,767
@@ -129,13 +130,16 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * invocation runs in a folder the user picked, with tools on and approvals skipped, since no
  * one is there to approve them; it uses the CLI's own setup, as running it there by hand would.
  * Agents print JSON lines, so each step can be shown as it happens (see agent-stream.ts);
- * `json` says the CLI will print them. `env` is added to the CLI's environment.
+ * `json` says the CLI will print them. Claude Code and Codex chats print JSON too, for the usage
+ * it carries; they print their answer whole either way. Copilot writes its usage to `usageFile`.
+ * `env` is added to the CLI's environment.
  */
 export function buildInvocation(
   backend: Backend,
   prompt: string,
   requestedEffort?: Effort,
   agent = false,
+  usageFile?: string,
 ): { args: string[]; stdin?: string; json: boolean; env?: Record<string, string> } {
   const { model, effort } = applyEffort(backend, requestedEffort);
   const effortArgs = (flag: string) => (effort ? [flag, effort] : []);
@@ -151,6 +155,7 @@ export function buildInvocation(
           "--model",
           model,
           ...effortArgs("--reasoning-effort"),
+          ...(usageFile ? ["--usage-output-file", usageFile] : []),
         ],
         stdin: prompt,
         json: agent,
@@ -166,7 +171,7 @@ export function buildInvocation(
             ? ["--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"]
             : [
                 "--output-format",
-                "text",
+                "json",
                 "--tools",
                 "",
                 "--strict-mcp-config",
@@ -176,7 +181,7 @@ export function buildInvocation(
           "--no-session-persistence",
         ],
         stdin: prompt,
-        json: agent,
+        json: true,
         ...(agent ? { env: CLAUDE_AGENT_ENV } : {}),
       };
     case "codex":
@@ -187,8 +192,9 @@ export function buildInvocation(
           "--model",
           model,
           ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : []),
+          "--json",
           ...(agent
-            ? ["--json", "--dangerously-bypass-approvals-and-sandbox"]
+            ? ["--dangerously-bypass-approvals-and-sandbox"]
             : [
                 ...CODEX_TOOLS_OFF.flatMap((setting) => ["-c", setting]),
                 "--sandbox",
@@ -207,7 +213,7 @@ export function buildInvocation(
           "-",
         ],
         stdin: prompt,
-        json: agent,
+        json: true,
       };
     case "agy": {
       // agy takes its prompt as an argument, which streams a chat's text as it comes. A longer
@@ -242,6 +248,24 @@ function sandboxDir(): string {
   const folder = path.join(os.tmpdir(), "model-backends-sandbox");
   mkdirSync(folder, { recursive: true });
   return folder;
+}
+
+/** A new file for Copilot to write one run's usage to, outside the folder it works in. */
+function usageFilePath(): string {
+  const folder = path.join(os.tmpdir(), "model-backends-usage");
+  mkdirSync(folder, { recursive: true });
+  return path.join(folder, `${randomUUID()}.json`);
+}
+
+/** The usage Copilot wrote, or null when it wrote none. The file is removed either way. */
+function readUsageFile(file: string): TokenUsage | null {
+  try {
+    return parseCopilotUsage(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  } finally {
+    rmSync(file, { force: true });
+  }
 }
 
 function killTree(child: ChildProcessWithoutNullStreams): void {
@@ -298,11 +322,13 @@ export function createCliAdapter(
       throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
     }
     const agent = Boolean(input.folder);
+    const usageFile = backend.adapter === "copilot" ? usageFilePath() : undefined;
     const { args, stdin, json, env } = buildInvocation(
       backend,
       flatten(input.messages, input.instructions),
       input.effort,
       agent,
+      usageFile,
     );
     const command = backend.command ?? backend.adapter;
     const child = spawn(command, args, {
@@ -343,12 +369,20 @@ export function createCliAdapter(
     const stream = json ? new AgentStream(backend.adapter, input.folder) : null;
     let held = "";
     let released = false;
+    // Usage goes out as it arrives, so a caller that cancels still has what was reported by then.
+    let lastUsage: TokenUsage | null = null;
+    const usageEvent = (usage: TokenUsage | null) => {
+      if (!usage || usage === lastUsage) return [];
+      lastUsage = usage;
+      return [{ type: "usage" as const, ...usage }];
+    };
     try {
       child.stdout.setEncoding("utf8");
       for await (const chunk of child.stdout as AsyncIterable<string>) {
         const clean = chunk.replace(ANSI, "");
         if (stream) {
           yield* stream.push(clean);
+          yield* usageEvent(stream.usage);
           continue;
         }
         if (released) {
@@ -362,12 +396,14 @@ export function createCliAdapter(
         }
       }
       const code = await closed;
+      const outcome = stream?.finish();
+      // Copilot's file has every model's tokens and its credits; its stream has neither.
+      yield* usageEvent((usageFile && readUsageFile(usageFile)) || (outcome?.usage ?? null));
 
       if (input.signal.aborted) throw new BackendError("cancelled", "Request cancelled");
       if (timedOut) throw new BackendError("timeout", `${command} timed out`);
       if (spawnError) throw new BackendError("unavailable", `Could not start ${command}`);
-      if (stream) {
-        const outcome = stream.finish();
+      if (outcome) {
         yield* outcome.steps;
         const { text } = outcome;
         if (code !== 0 || outcome.fatal || (!text.trim() && outcome.errors.length)) {
@@ -390,6 +426,7 @@ export function createCliAdapter(
       clearTimeout(timer);
       input.signal.removeEventListener("abort", stop);
       if (child.exitCode === null && child.signalCode === null) stop();
+      if (usageFile) rmSync(usageFile, { force: true });
     }
   };
 }

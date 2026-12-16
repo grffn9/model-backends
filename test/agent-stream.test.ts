@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { AgentStream, describeTool, unwrapShell } from "../src/adapters/agent-stream.ts";
+import {
+  AgentStream,
+  describeTool,
+  parseCopilotUsage,
+  unwrapShell,
+} from "../src/adapters/agent-stream.ts";
 import { buildInvocation, createCliAdapter } from "../src/adapters/cli.ts";
 import type { SpawnFn } from "../src/adapters/cli.ts";
 import { BackendError } from "../src/types.ts";
@@ -158,15 +163,15 @@ test("shell wrappers are taken off commands", () => {
   assert.equal(unwrapShell(pwsh), `@'\nhi\n'@ | Set-Content a.txt" 2>&1`);
 });
 
-test("agent invocations ask each CLI for its JSON stream; chats stay plain text", () => {
+test("agent invocations ask each CLI for its JSON stream; Antigravity and Copilot chats stay plain text", () => {
   const args = (adapter: AdapterName, agent: boolean) =>
     buildInvocation(makeBackend({ id: "c", adapter }), "hi", undefined, agent).args.join(" ");
   assert.match(args("claude-cli", true), /--output-format stream-json --verbose/);
-  assert.match(args("claude-cli", false), /--output-format text/);
+  assert.match(args("claude-cli", false), /--output-format json/);
   assert.match(args("agy", true), /--output-format stream-json/);
   assert.doesNotMatch(args("agy", false), /--output-format/);
   assert.match(args("codex", true), /--json/);
-  assert.doesNotMatch(args("codex", false), /--json/);
+  assert.match(args("codex", false), /--json/);
   assert.match(args("copilot", true), /--output-format json/);
   assert.doesNotMatch(args("copilot", true), /(^| )-s( |$)/);
   assert.match(args("copilot", false), /^-s /);
@@ -208,7 +213,7 @@ test("the CLI adapter streams an agent's steps before its answer", async () => {
     );
     assert.deepEqual(
       events.map((event) => event.type),
-      ["step", "step", "text"],
+      ["step", "step", "usage", "text"],
     );
     const last = events.at(-1);
     assert.match(last?.type === "text" ? last.text : "", /printed `\?\? hello\.txt`/);
@@ -278,4 +283,225 @@ test("a fatal result on exit 0 still fails the run", async () => {
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
+});
+
+test("each CLI's agent stream gives the usage it reports, cache and reasoning included", () => {
+  // Claude Code sums every model the run used, here a small one it calls for itself as well.
+  assert.deepEqual(parse("claude-cli", sample("claude.jsonl")).usage, {
+    inputTokens: 926 + 4 + 36407 + 36849,
+    cachedInputTokens: 36407,
+    cacheWriteTokens: 36849,
+    outputTokens: 16 + 248,
+    reasoningTokens: 0,
+    costUsd: 0.00886427,
+  });
+  assert.deepEqual(parse("codex", sample("codex.jsonl")).usage, {
+    inputTokens: 26663,
+    cachedInputTokens: 13056,
+    cacheWriteTokens: 0,
+    outputTokens: 92,
+    reasoningTokens: 0,
+  });
+  // Antigravity counts cache reads apart from input, and thinking apart from output.
+  assert.deepEqual(parse("agy", sample("agy.jsonl")).usage, {
+    inputTokens: 14129 + 15345,
+    cachedInputTokens: 15345,
+    outputTokens: 161,
+    reasoningTokens: 0,
+  });
+  // Copilot's stream has no token counts: they come from its usage file.
+  assert.equal(parse("copilot", sample("copilot.jsonl")).usage, null);
+});
+
+test("chats in JSON give the same usage: Claude Code's single result and Codex's events", () => {
+  const claude = parse("claude-cli", sample("claude-chat.jsonl"));
+  assert.equal(claude.text, "hi");
+  assert.deepEqual(claude.usage, {
+    inputTokens: 2 + 658 + 8011,
+    cachedInputTokens: 658,
+    cacheWriteTokens: 8011,
+    outputTokens: 4,
+    reasoningTokens: 0,
+    costUsd: 0.0016109800000000001,
+  });
+  const codex = parse("codex", sample("codex-chat.jsonl"));
+  assert.equal(codex.text, "hi");
+  assert.deepEqual(codex.usage, {
+    inputTokens: 12020,
+    cachedInputTokens: 8704,
+    cacheWriteTokens: 0,
+    outputTokens: 5,
+    reasoningTokens: 0,
+  });
+});
+
+test("Codex's turns add up, and a failed Claude Code run still reports what it used", () => {
+  const codex = new AgentStream("codex", FOLDER);
+  const turn = (input: number, output: number) =>
+    `${JSON.stringify({ type: "turn.completed", usage: { input_tokens: input, output_tokens: output } })}\n`;
+  codex.push(turn(100, 10) + turn(50, 5));
+  assert.deepEqual(codex.finish().usage, { inputTokens: 150, outputTokens: 15 });
+
+  const claude = new AgentStream("claude-cli", FOLDER);
+  claude.push(
+    JSON.stringify({
+      type: "result",
+      subtype: "error_max_turns",
+      is_error: true,
+      total_cost_usd: 0.5,
+      usage: { input_tokens: 7, cache_read_input_tokens: 3, output_tokens: 9 },
+    }),
+  );
+  const outcome = claude.finish();
+  assert.equal(outcome.fatal, true);
+  assert.deepEqual(outcome.usage, {
+    inputTokens: 10,
+    cachedInputTokens: 3,
+    outputTokens: 9,
+    costUsd: 0.5,
+  });
+});
+
+test("usage is null when a CLI reports none, so the run stays an estimate", () => {
+  const stream = new AgentStream("claude-cli", FOLDER);
+  stream.push(`${JSON.stringify({ type: "result", subtype: "success", result: "hi" })}\n`);
+  assert.equal(stream.finish().usage, null);
+  const plain = new AgentStream("codex", FOLDER);
+  plain.push("an older CLI printing text\n");
+  assert.equal(plain.finish().usage, null);
+});
+
+test("Copilot's usage file gives tokens per model and its AI credits", () => {
+  const read = (name: string) => readFileSync(path.join(FIXTURES, name), "utf8");
+  assert.deepEqual(parseCopilotUsage(read("copilot-usage.json")), {
+    inputTokens: 18591,
+    cachedInputTokens: 10870,
+    cacheWriteTokens: 7718,
+    outputTokens: 1032,
+    reasoningTokens: 64,
+    credits: 3.0708,
+  });
+  // A run stopped by its quota used nothing, and says so.
+  assert.deepEqual(parseCopilotUsage(read("copilot-usage-quota.json")), {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    credits: 0,
+  });
+  // Credits it couldn't price are left out rather than counted as none.
+  const unpriced = JSON.parse(read("copilot-usage.json")) as Record<string, unknown>;
+  unpriced.aiCreditsStatus = "unavailable";
+  assert.equal(parseCopilotUsage(JSON.stringify(unpriced))?.credits, undefined);
+  assert.equal(parseCopilotUsage("not json"), null);
+  assert.equal(parseCopilotUsage("{}"), null);
+});
+
+test("chats ask Claude Code and Codex for JSON, and Copilot for a usage file", () => {
+  const backend = (adapter: AdapterName) => makeBackend({ id: "c", adapter });
+  const claude = buildInvocation(backend("claude-cli"), "hi");
+  assert.match(claude.args.join(" "), /--output-format json/);
+  assert.equal(claude.json, true);
+  const codex = buildInvocation(backend("codex"), "hi");
+  assert.ok(codex.args.includes("--json"));
+  assert.equal(codex.json, true);
+  for (const agent of [false, true]) {
+    const copilot = buildInvocation(backend("copilot"), "hi", undefined, agent, "usage.json");
+    assert.match(copilot.args.join(" "), /--usage-output-file usage\.json/);
+  }
+});
+
+/** Prints a sample like printsSample, and writes Copilot's usage file where it is asked to. */
+function writesUsage(text: string, usage: string | null, exitCode = 0): SpawnFn {
+  return (command, args, options) => {
+    const at = args.indexOf("--usage-output-file");
+    if (usage !== null && at !== -1) writeFileSync(args[at + 1] as string, usage);
+    return printsSample(text, exitCode)(command, args, options);
+  };
+}
+
+async function drainChat(spawnFn: SpawnFn, adapter: AdapterName) {
+  const events: OutputEvent[] = [];
+  const run = createCliAdapter(spawnFn)(makeBackend({ id: "c", adapter }), {
+    messages: [{ role: "user", content: "hello" }],
+    attachments: [],
+    signal: new AbortController().signal,
+  });
+  for await (const event of run) events.push(event);
+  return events;
+}
+
+const usageOf = (events: OutputEvent[]) => events.filter((event) => event.type === "usage").at(-1);
+
+test("the CLI adapter yields the usage a chat reports with its answer", async () => {
+  const claude = await drainChat(printsSample(sample("claude-chat.jsonl")), "claude-cli");
+  assert.deepEqual(
+    claude.filter((event) => event.type === "text"),
+    [{ type: "text", text: "hi" }],
+  );
+  assert.equal(usageOf(claude)?.type === "usage" && usageOf(claude)?.outputTokens, 4);
+
+  const codex = await drainChat(printsSample(sample("codex-chat.jsonl")), "codex");
+  assert.deepEqual(usageOf(codex), {
+    type: "usage",
+    inputTokens: 12020,
+    cachedInputTokens: 8704,
+    cacheWriteTokens: 0,
+    outputTokens: 5,
+    reasoningTokens: 0,
+  });
+
+  const usage = readFileSync(path.join(FIXTURES, "copilot-usage.json"), "utf8");
+  const copilot = await drainChat(writesUsage("hi there", usage), "copilot");
+  assert.deepEqual(
+    copilot.filter((event) => event.type === "text"),
+    [{ type: "text", text: "hi there\n" }],
+  );
+  const reported = usageOf(copilot);
+  assert.equal(reported?.type === "usage" && reported.credits, 3.0708);
+});
+
+test("a Copilot agent's usage file is read, and a failed run still reports its usage first", async () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-agent-"));
+  const quota = readFileSync(path.join(FIXTURES, "copilot-usage-quota.json"), "utf8");
+  try {
+    const usage = readFileSync(path.join(FIXTURES, "copilot-usage.json"), "utf8");
+    const events = await drainAgent(
+      writesUsage(sample("copilot.jsonl", folder), usage),
+      "copilot",
+      folder,
+    );
+    assert.deepEqual(
+      events.map((event) => event.type),
+      ["step", "step", "step", "usage", "text"],
+    );
+
+    const seen: OutputEvent[] = [];
+    const run = createCliAdapter(writesUsage(sample("copilot-quota.jsonl", folder), quota, 1))(
+      makeBackend({ id: "c", adapter: "copilot" }),
+      {
+        messages: [{ role: "user", content: "hello" }],
+        attachments: [],
+        signal: new AbortController().signal,
+        folder,
+      },
+    );
+    await assert.rejects(async () => {
+      for await (const event of run) seen.push(event);
+    }, BackendError);
+    assert.equal(usageOf(seen)?.type, "usage");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a CLI that reports no usage yields none, so the caller can mark it estimated", async () => {
+  const events = await drainChat(writesUsage("hi there", null), "copilot");
+  assert.equal(usageOf(events), undefined);
+  const claude = await drainChat(
+    printsSample(JSON.stringify({ type: "result", subtype: "success", result: "hi" })),
+    "claude-cli",
+  );
+  assert.equal(usageOf(claude), undefined);
 });

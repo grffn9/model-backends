@@ -3,7 +3,7 @@
  * plus the final answer. Each CLI has its own format; samples are in test/fixtures/agent-stream.
  */
 import path from "node:path";
-import type { AdapterName, StepEvent as Step } from "../types.ts";
+import type { AdapterName, StepEvent as Step, TokenUsage } from "../types.ts";
 
 /** What one line of a CLI's output means. */
 type Parsed =
@@ -11,7 +11,9 @@ type Parsed =
   | { type: "message"; text: string }
   | { type: "result"; text: string }
   /** fatal: the CLI says the run failed. Other errors may be retries it recovers from. */
-  | { type: "error"; message: string; fatal: boolean };
+  | { type: "error"; message: string; fatal: boolean }
+  /** The run's usage so far, or with `add`, one more turn's to add to it. */
+  | { type: "usage"; usage: TokenUsage; add?: boolean };
 
 type LineParser = (event: Record<string, unknown>) => Parsed[];
 
@@ -22,6 +24,8 @@ export interface StreamOutcome {
   text: string;
   errors: string[];
   fatal: boolean;
+  /** The tokens the CLI reported, or null when it reported none. */
+  usage: TokenUsage | null;
 }
 
 const SUMMARY_LENGTH = 160;
@@ -34,6 +38,126 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
+
+const num = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) ? value : undefined;
+
+type Detail = "cachedInputTokens" | "cacheWriteTokens" | "reasoningTokens" | "costUsd" | "credits";
+const DETAILS: Detail[] = [
+  "cachedInputTokens",
+  "cacheWriteTokens",
+  "reasoningTokens",
+  "costUsd",
+  "credits",
+];
+
+/** Usage from counts that may be missing: a detail no count gave is left out, not made zero. */
+function usageOf(
+  inputTokens: number,
+  outputTokens: number,
+  details: Partial<Record<Detail, number | undefined>>,
+): TokenUsage {
+  const usage: TokenUsage = { inputTokens, outputTokens };
+  for (const key of DETAILS) {
+    const value = details[key];
+    if (value !== undefined) usage[key] = value;
+  }
+  return usage;
+}
+
+/** Two runs' usage together. A detail either one gave is kept. */
+function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+  const details: Partial<Record<Detail, number>> = {};
+  for (const key of DETAILS) {
+    if (a[key] !== undefined || b[key] !== undefined) details[key] = (a[key] ?? 0) + (b[key] ?? 0);
+  }
+  return usageOf(a.inputTokens + b.inputTokens, a.outputTokens + b.outputTokens, details);
+}
+
+/** Sums a field over records, or undefined when none has it. */
+function sumOf(records: Record<string, unknown>[], key: string): number | undefined {
+  const values = records.map((record) => num(record[key])).filter((value) => value !== undefined);
+  return values.length ? values.reduce((total, value) => total + value, 0) : undefined;
+}
+
+/**
+ * Claude Code's result: `modelUsage` covers every model the run used, including small ones Claude
+ * Code calls for itself, where `usage` has only the main one. Its input leaves out the cache.
+ */
+function claudeUsage(event: Record<string, unknown>): TokenUsage | null {
+  const costUsd = num(event.total_cost_usd);
+  const models = isObject(event.modelUsage) ? Object.values(event.modelUsage).filter(isObject) : [];
+  if (models.length) {
+    const cachedInputTokens = sumOf(models, "cacheReadInputTokens");
+    const cacheWriteTokens = sumOf(models, "cacheCreationInputTokens");
+    return usageOf(
+      (sumOf(models, "inputTokens") ?? 0) + (cachedInputTokens ?? 0) + (cacheWriteTokens ?? 0),
+      sumOf(models, "outputTokens") ?? 0,
+      {
+        cachedInputTokens,
+        cacheWriteTokens,
+        reasoningTokens: sumOf(models, "thinkingTokens"),
+        costUsd,
+      },
+    );
+  }
+  if (!isObject(event.usage)) return null;
+  const usage = event.usage;
+  const cachedInputTokens = num(usage.cache_read_input_tokens);
+  const cacheWriteTokens = num(usage.cache_creation_input_tokens);
+  const details = isObject(usage.output_tokens_details) ? usage.output_tokens_details : {};
+  return usageOf(
+    (num(usage.input_tokens) ?? 0) + (cachedInputTokens ?? 0) + (cacheWriteTokens ?? 0),
+    num(usage.output_tokens) ?? 0,
+    { cachedInputTokens, cacheWriteTokens, reasoningTokens: num(details.thinking_tokens), costUsd },
+  );
+}
+
+/** One Codex turn. Its input already includes cached input, and its output reasoning. */
+function codexUsage(usage: Record<string, unknown>): TokenUsage {
+  return usageOf(num(usage.input_tokens) ?? 0, num(usage.output_tokens) ?? 0, {
+    cachedInputTokens: num(usage.cached_input_tokens),
+    cacheWriteTokens: num(usage.cache_write_input_tokens),
+    reasoningTokens: num(usage.reasoning_output_tokens),
+  });
+}
+
+/** Antigravity's result counts cache reads apart from input, and thinking apart from output. */
+function agyUsage(usage: Record<string, unknown>): TokenUsage {
+  const cachedInputTokens = num(usage.cache_read_tokens);
+  const reasoningTokens = num(usage.thinking_tokens);
+  return usageOf(
+    (num(usage.input_tokens) ?? 0) + (cachedInputTokens ?? 0),
+    (num(usage.output_tokens) ?? 0) + (reasoningTokens ?? 0),
+    { cachedInputTokens, reasoningTokens },
+  );
+}
+
+/**
+ * The usage file Copilot writes with `--usage-output-file`: tokens per model, and AI credits as
+ * nano AIU (10^9 to a credit). Null when the file isn't one, such as when the run never wrote it.
+ * Credits Copilot couldn't price are left out.
+ */
+export function parseCopilotUsage(text: string): TokenUsage | null {
+  let file: unknown;
+  try {
+    file = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isObject(file) || !isObject(file.modelMetrics)) return null;
+  const models = Object.values(file.modelMetrics)
+    .filter(isObject)
+    .map((metrics) => (isObject(metrics.usage) ? metrics.usage : {}));
+  const sum = (key: string) => sumOf(models, key) ?? 0;
+  const nano = num(file.totalNanoAiu);
+  return usageOf(sum("inputTokens"), sum("outputTokens"), {
+    cachedInputTokens: sum("cacheReadTokens"),
+    cacheWriteTokens: sum("cacheWriteTokens"),
+    reasoningTokens: sum("reasoningTokens"),
+    credits: nano === undefined || file.aiCreditsStatus === "unavailable" ? undefined : nano / 1e9,
+  });
+}
 
 function oneLine(text: string, max: number): string {
   const line = text.replace(/\s+/g, " ").trim();
@@ -168,12 +292,15 @@ function claudeParser(folder?: string): LineParser {
       });
     }
     if (event.type === "result") {
+      // A failed run is billed too, so its usage counts.
+      const reported = claudeUsage(event);
+      const usage: Parsed[] = reported ? [{ type: "usage", usage: reported }] : [];
       if (event.is_error === true || event.subtype !== "success") {
         const status = event.api_error_status ? ` (${String(event.api_error_status)})` : "";
         const message = str(event.result) || str(event.subtype) || "Claude Code reported an error";
-        return [{ type: "error", message: `${message}${status}`, fatal: true }];
+        return [...usage, { type: "error", message: `${message}${status}`, fatal: true }];
       }
-      return [{ type: "result", text: str(event.result) }];
+      return [...usage, { type: "result", text: str(event.result) }];
     }
     return [];
   };
@@ -202,10 +329,15 @@ function agyParser(folder?: string): LineParser {
     }
     if (event.event === "result" && isObject(event.result)) {
       const result = event.result;
-      if (result.status === "SUCCESS") return [{ type: "result", text: str(result.response) }];
+      const usage: Parsed[] = isObject(result.usage)
+        ? [{ type: "usage", usage: agyUsage(result.usage) }]
+        : [];
+      if (result.status === "SUCCESS") {
+        return [...usage, { type: "result", text: str(result.response) }];
+      }
       const error = isObject(result.error) ? str(result.error.message) : str(result.error);
       const message = error || str(result.response) || `Antigravity ended: ${str(result.status)}`;
-      return [{ type: "error", message, fatal: true }];
+      return [...usage, { type: "error", message, fatal: true }];
     }
     if (event.event === "error") {
       const error = isObject(event.error) ? str(event.error.message) : str(event.error);
@@ -268,6 +400,10 @@ function codexParser(folder?: string): LineParser {
           return [];
       }
     }
+    // Each turn reports its own usage; `codex exec resume` can run more than one.
+    if (event.type === "turn.completed" && isObject(event.usage)) {
+      return [{ type: "usage", usage: codexUsage(event.usage), add: true }];
+    }
     if (event.type === "turn.failed") {
       const error = isObject(event.error) ? str(event.error.message) : "";
       return [{ type: "error", message: error || "Codex turn failed", fatal: true }];
@@ -321,6 +457,7 @@ export class AgentStream {
   private raw = "";
   private readonly errors: string[] = [];
   private fatal = false;
+  private reported: TokenUsage | null = null;
 
   constructor(adapter: AdapterName, folder?: string) {
     const make = PARSERS[adapter];
@@ -368,6 +505,10 @@ export class AgentStream {
           if (parsed.message) this.errors.push(parsed.message);
           if (parsed.fatal) this.fatal = true;
           break;
+        case "usage":
+          this.reported =
+            parsed.add && this.reported ? addUsage(this.reported, parsed.usage) : parsed.usage;
+          break;
       }
     }
     return steps;
@@ -380,12 +521,17 @@ export class AgentStream {
     return summary ? [{ type: "step", tool: "message", summary }] : [];
   }
 
+  /** The tokens the CLI has reported so far, or null while it has reported none. */
+  get usage(): TokenUsage | null {
+    return this.reported;
+  }
+
   finish(): StreamOutcome {
     const steps = this.buffer ? this.line(this.buffer) : [];
     this.buffer = "";
     const text = this.fatal
       ? ""
       : (this.result ?? this.held ?? (this.parsedAny ? "" : this.raw.trim()));
-    return { steps, text, errors: [...this.errors], fatal: this.fatal };
+    return { steps, text, errors: [...this.errors], fatal: this.fatal, usage: this.reported };
   }
 }

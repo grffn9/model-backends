@@ -11,6 +11,7 @@ import type {
   GenerateInput,
   OutputEvent,
   StepEvent,
+  TokenUsage,
 } from "./types.ts";
 import type { UsageLedger } from "./usage.ts";
 
@@ -122,14 +123,14 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
     yield { type: "attempt", backend: backend.id, label: backend.label };
     const started = now();
     let sent = false;
-    let usage = { inputTokens: 0, outputTokens: 0 };
+    let usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
     try {
       // Each backend gets the level nearest the one asked for, or none if it takes no setting.
       const effort = input.effort && nearestEffort(backend, input.effort);
       const request = { ...input, effort };
       for await (const event of adapter(backend, request) as AsyncIterable<OutputEvent>) {
         if (event.type === "usage") {
-          usage = { inputTokens: event.inputTokens, outputTokens: event.outputTokens };
+          usage = countsOf(event);
           continue;
         }
         if (event.type === "text" || event.type === "image") sent = true;
@@ -158,18 +159,34 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
       (usage.inputTokens * backend.price.input + usage.outputTokens * backend.price.output) / 1e6;
     const latencyMs = now() - started;
     record(options, backend, "ok", usage, latencyMs);
-    yield { type: "done", backend: backend.id, label: backend.label, ...usage, usd, latencyMs };
+    const { inputTokens, outputTokens } = usage;
+    yield {
+      type: "done",
+      backend: backend.id,
+      label: backend.label,
+      inputTokens,
+      outputTokens,
+      usd,
+      latencyMs,
+    };
     return;
   }
 
   throw lastError ?? new BackendError("unavailable", "No backend is available");
 }
 
+/** A usage event's counts, without its type. */
+function countsOf(event: Extract<OutputEvent, { type: "usage" }>): TokenUsage {
+  const counts: TokenUsage & { type?: string } = { ...event };
+  delete counts.type;
+  return counts;
+}
+
 function record(
   options: FallbackOptions,
   backend: Backend,
   status: string,
-  usage: { inputTokens: number; outputTokens: number },
+  usage: TokenUsage,
   latencyMs: number,
 ): void {
   options.ledger?.record({
