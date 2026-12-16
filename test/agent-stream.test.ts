@@ -220,21 +220,46 @@ test("an interactive agent keeps the user's full Claude Code setup", () => {
   for (const flag of [...LEAN_FLAGS, "--mcp-config"]) assert.ok(!args.includes(flag), flag);
 });
 
-test("unattended changes nothing for chats or other CLIs", () => {
+test("an unattended Copilot agent drops the built-in MCP servers; an interactive one keeps them", () => {
+  const backend = makeBackend({ id: "c", adapter: "copilot" });
+  const lean = buildInvocation(backend, "hi", undefined, true, {}).args;
+  assert.ok(lean.includes("--disable-builtin-mcps"));
+  // Still an agent: tools on and JSON steps.
+  assert.ok(lean.includes("--allow-all-tools"));
+  assert.match(lean.join(" "), /--output-format json/);
+  const interactive = buildInvocation(backend, "hi", undefined, true).args;
+  assert.ok(!interactive.includes("--disable-builtin-mcps"));
+});
+
+test("an unattended Codex agent searches the web cache, not live pages; an interactive one doesn't change", () => {
+  const backend = makeBackend({ id: "c", adapter: "codex" });
+  const settings = (args: string[]) =>
+    args.flatMap((arg, i) => (args[i - 1] === "-c" ? [arg] : []));
+  const lean = buildInvocation(backend, "hi", undefined, true, {}).args;
+  assert.ok(settings(lean).includes("web_search=cached"));
+  assert.ok(lean.includes("--dangerously-bypass-approvals-and-sandbox"));
+  const interactive = buildInvocation(backend, "hi", undefined, true).args;
+  assert.ok(!settings(interactive).some((setting) => setting.startsWith("web_search=")));
+  // A resumed run keeps the setting, since `exec resume` takes the run's options as its own.
+  const resumed = buildInvocation(backend, "hi", undefined, true, {}, { id: "abc" }).args;
+  assert.ok(settings(resumed).includes("web_search=cached"));
+});
+
+test("unattended changes nothing for chats or for Antigravity", () => {
   const lean = { mcpConfig: path.join(FOLDER, ".mcp.json") };
-  const claude = makeBackend({ id: "c", adapter: "claude-cli" });
-  assert.deepEqual(
-    buildInvocation(claude, "hi", undefined, false, lean),
-    buildInvocation(claude, "hi", undefined, false),
-  );
-  for (const adapter of ["agy", "codex", "copilot"] as const) {
+  for (const adapter of ["claude-cli", "codex", "copilot"] as const) {
     const backend = makeBackend({ id: "c", adapter });
     assert.deepEqual(
-      buildInvocation(backend, "hi", undefined, true, lean),
-      buildInvocation(backend, "hi", undefined, true),
+      buildInvocation(backend, "hi", undefined, false, lean),
+      buildInvocation(backend, "hi", undefined, false),
       adapter,
     );
   }
+  const agy = makeBackend({ id: "c", adapter: "agy" });
+  assert.deepEqual(
+    buildInvocation(agy, "hi", undefined, true, lean),
+    buildInvocation(agy, "hi", undefined, true),
+  );
 });
 
 /** Runs a Node script that prints a sample slowly, in place of the real CLI. */
