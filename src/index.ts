@@ -119,7 +119,9 @@ export {
   classifyFailure,
   createCliAdapter,
   flatten,
+  forgetCliSession,
 } from "./adapters/cli.ts";
-export type { SpawnFn } from "./adapters/cli.ts";
+export type { ForgetOptions, SpawnFn } from "./adapters/cli.ts";
 export { AgentStream, describeTool, parseCopilotUsage } from "./adapters/agent-stream.ts";
+export type { StreamEvent } from "./adapters/agent-stream.ts";
 export { errorFromFetch, errorFromStatus, parseRetryAfter, readSse } from "./adapters/http.ts";

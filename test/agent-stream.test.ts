@@ -10,6 +10,7 @@ import {
   parseCopilotUsage,
   unwrapShell,
 } from "../src/adapters/agent-stream.ts";
+import type { StreamEvent } from "../src/adapters/agent-stream.ts";
 import { buildInvocation, createCliAdapter } from "../src/adapters/cli.ts";
 import type { SpawnFn } from "../src/adapters/cli.ts";
 import { BackendError } from "../src/types.ts";
@@ -30,13 +31,16 @@ function sample(name: string, folder = FOLDER): string {
 /** Feeds a sample in uneven chunks, as a pipe would, so lines arrive split. */
 function parse(adapter: AdapterName, text: string, folder = FOLDER) {
   const stream = new AgentStream(adapter, folder);
-  const steps: StepEvent[] = [];
-  for (let at = 0; at < text.length; at += 97) steps.push(...stream.push(text.slice(at, at + 97)));
+  const events: StreamEvent[] = [];
+  for (let at = 0; at < text.length; at += 97) events.push(...stream.push(text.slice(at, at + 97)));
   const outcome = stream.finish();
-  return { ...outcome, steps: [...steps, ...outcome.steps] };
+  const all = [...events, ...outcome.steps];
+  const steps = all.filter((event): event is StepEvent => event.type === "step");
+  return { ...outcome, steps };
 }
 
-const summaries = (steps: StepEvent[]) => steps.map((step) => step.summary);
+const summaries = (events: StreamEvent[]) =>
+  events.flatMap((event) => (event.type === "step" ? [event.summary] : []));
 
 test("Claude Code's stream-json shows each tool call and ends with its result", () => {
   const { steps, text, fatal } = parse("claude-cli", sample("claude.jsonl"));
@@ -497,6 +501,7 @@ test("chats ask Claude Code and Codex for JSON, and Copilot for a usage file", (
       "hi",
       undefined,
       agent,
+      undefined,
       undefined,
       "usage.json",
     );

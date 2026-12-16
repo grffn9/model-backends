@@ -124,6 +124,13 @@ export interface GenerateInput {
   unattended?: boolean;
   /** Sent as the system prompt; CLIs, which take none, get it ahead of the prompt. */
   instructions?: string;
+  /**
+   * CLI agent runs only: keep the CLI's own session, so a later turn can carry it on. `{}` starts
+   * one and `{ id }` carries on one an earlier run reported, sending the CLI only the last message.
+   * An id belongs to the backend that reported it. Unset, the CLI keeps nothing and is sent the
+   * whole conversation each time. Remove a kept session with forgetCliSession once it's done.
+   */
+  session?: { id?: string };
 }
 
 /**
@@ -160,8 +167,15 @@ export interface TokenUsage {
   credits?: number;
 }
 
+/** The id of the CLI session an agent run keeps, reported when it is known. Not output. */
+export interface SessionEvent {
+  type: "session";
+  id: string;
+}
+
 export type OutputEvent =
   | StepEvent
+  | SessionEvent
   | { type: "text"; text: string }
   | { type: "image"; mime: string; data: string }
   /**

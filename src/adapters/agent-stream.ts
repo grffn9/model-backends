@@ -3,13 +3,17 @@
  * plus the final answer. Each CLI has its own format; samples are in test/fixtures/agent-stream.
  */
 import path from "node:path";
-import type { AdapterName, StepEvent as Step, TokenUsage } from "../types.ts";
+import type { AdapterName, SessionEvent, StepEvent as Step, TokenUsage } from "../types.ts";
+
+/** What the stream reports as it goes: steps, and the CLI's session id once it prints it. */
+export type StreamEvent = Step | SessionEvent;
 
 /** What one line of a CLI's output means. */
 type Parsed =
   | { type: "tool"; tool: string; summary: string }
   | { type: "message"; text: string }
   | { type: "result"; text: string }
+  | { type: "session"; id: string }
   /** fatal: the CLI says the run failed. Other errors may be retries it recovers from. */
   | { type: "error"; message: string; fatal: boolean }
   /** The run's usage so far, or with `add`, one more turn's to add to it. */
@@ -19,7 +23,7 @@ type LineParser = (event: Record<string, unknown>) => Parsed[];
 
 export interface StreamOutcome {
   /** Steps from a last line that had no newline after it. */
-  steps: Step[];
+  steps: StreamEvent[];
   /** The final answer: the CLI's result, else the agent's last message. */
   text: string;
   errors: string[];
@@ -311,6 +315,9 @@ function agyParser(folder?: string): LineParser {
   const seen = new Set<number>();
   const text = new Map<number, string>();
   return (event) => {
+    if (event.event === "init" && str(event.conversation_id)) {
+      return [{ type: "session", id: str(event.conversation_id) }];
+    }
     if (event.event === "step_update" && isObject(event.step_update)) {
       const update = event.step_update;
       const index = typeof update.step_index === "number" ? update.step_index : -1;
@@ -351,6 +358,9 @@ function agyParser(folder?: string): LineParser {
 function codexParser(folder?: string): LineParser {
   const seen = new Set<string>();
   return (event) => {
+    if (event.type === "thread.started" && str(event.thread_id)) {
+      return [{ type: "session", id: str(event.thread_id) }];
+    }
     if (
       (event.type === "item.started" || event.type === "item.completed") &&
       isObject(event.item)
@@ -466,14 +476,14 @@ export class AgentStream {
   }
 
   /** Steps to show now, from a chunk of stdout. */
-  push(chunk: string): Step[] {
+  push(chunk: string): StreamEvent[] {
     this.buffer += chunk;
     const lines = this.buffer.split("\n");
     this.buffer = lines.pop() ?? "";
     return lines.flatMap((line) => this.line(line));
   }
 
-  private line(line: string): Step[] {
+  private line(line: string): StreamEvent[] {
     const trimmed = line.trim();
     if (!trimmed) return [];
     let event: unknown;
@@ -487,7 +497,7 @@ export class AgentStream {
       return [];
     }
     this.parsedAny = true;
-    const steps: Step[] = [];
+    const steps: StreamEvent[] = [];
     for (const parsed of this.parse(event)) {
       switch (parsed.type) {
         case "tool":
@@ -500,6 +510,9 @@ export class AgentStream {
           break;
         case "result":
           this.result = parsed.text;
+          break;
+        case "session":
+          steps.push(parsed);
           break;
         case "error":
           if (parsed.message) this.errors.push(parsed.message);

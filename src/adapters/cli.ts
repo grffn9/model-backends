@@ -1,15 +1,24 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
 import { withoutSecrets } from "../secret-env.ts";
 import { AgentStream, parseCopilotUsage } from "./agent-stream.ts";
+import type { StreamEvent } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
-import type { Adapter, Backend, ChatMessage, Effort, TokenUsage } from "../types.ts";
+import type {
+  Adapter,
+  Backend,
+  ChatMessage,
+  Effort,
+  GenerateInput,
+  OutputEvent,
+  TokenUsage,
+} from "../types.ts";
 
 /**
  * The longest prompt passed as an argument. Windows caps a whole command line at 32,767
@@ -141,6 +150,11 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * from `mcpConfig` (the folder's own .mcp.json, or none), and moves the per-folder parts of its
  * system prompt into the first message, so runs in different folders share a prompt cache.
  * Hooks, settings and CLAUDE.md still load. Other CLIs and chats ignore it.
+ *
+ * An agent given `session` keeps the CLI's session, or carries on the one with its id; chats never
+ * keep one. `sessionId` is the session's id when it is known up front: Claude Code and Copilot
+ * start a new one under an id they are given, while Codex and Antigravity name their own and
+ * print it (see agent-stream.ts).
  */
 export function buildInvocation(
   backend: Backend,
@@ -148,11 +162,22 @@ export function buildInvocation(
   requestedEffort?: Effort,
   agent = false,
   unattended?: { mcpConfig?: string },
+  session?: GenerateInput["session"],
   usageFile?: string,
-): { args: string[]; stdin?: string; json: boolean; env?: Record<string, string> } {
+): {
+  args: string[];
+  stdin?: string;
+  json: boolean;
+  env?: Record<string, string>;
+  sessionId?: string;
+} {
   const { model, effort } = applyEffort(backend, requestedEffort);
   const effortArgs = (flag: string) => (effort ? [flag, effort] : []);
   const lean = agent && unattended ? unattended : null;
+  const kept = agent ? session : undefined;
+  const resume = kept?.id;
+  /** The id a CLI that takes one is started or carried on under. */
+  const named = kept ? (resume ?? randomUUID()) : undefined;
   switch (backend.adapter) {
     case "copilot":
       return {
@@ -165,10 +190,12 @@ export function buildInvocation(
           "--model",
           model,
           ...effortArgs("--reasoning-effort"),
+          ...(named ? ["--session-id", named] : []),
           ...(usageFile ? ["--usage-output-file", usageFile] : []),
         ],
         stdin: prompt,
         json: agent,
+        ...(named ? { sessionId: named } : {}),
       };
     case "claude-cli":
       return {
@@ -196,18 +223,25 @@ export function buildInvocation(
                 ...(lean.mcpConfig ? ["--mcp-config", lean.mcpConfig] : []),
               ]
             : []),
-          // Keeps these runs out of the user's own Claude Code session list.
-          "--no-session-persistence",
+          // Unless the session is kept, keeps these runs out of the user's own session list.
+          ...(!named
+            ? ["--no-session-persistence"]
+            : resume
+              ? ["--resume", resume]
+              : ["--session-id", named]),
         ],
         stdin: prompt,
         json: true,
         ...(agent ? { env: CLAUDE_AGENT_ENV } : {}),
+        ...(named ? { sessionId: named } : {}),
       };
     case "codex":
       // -c values that aren't valid TOML are read as plain strings, so no quotes are needed.
+      // `exec resume` takes the run's options as its own, all but --color, which stays exec's.
       return {
         args: [
           "exec",
+          ...(resume ? ["--color", "never", "resume"] : []),
           "--model",
           model,
           ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : []),
@@ -225,14 +259,14 @@ export function buildInvocation(
           "-c",
           "service_tier=default",
           "--skip-git-repo-check",
-          // Keeps these runs out of the user's own Codex session list.
-          "--ephemeral",
-          "--color",
-          "never",
+          // Unless the session is kept, keeps these runs out of the user's own session list.
+          ...(kept ? [] : ["--ephemeral"]),
+          ...(resume ? [resume] : ["--color", "never"]),
           "-",
         ],
         stdin: prompt,
         json: true,
+        ...(resume ? { sessionId: resume } : {}),
       };
     case "agy": {
       // agy takes its prompt as an argument, which streams a chat's text as it comes. A longer
@@ -249,12 +283,14 @@ export function buildInvocation(
           ...(agent
             ? ["--dangerously-skip-permissions"]
             : ["--disable-slash-commands", "--settings", AGY_DENY_ALL_TOOLS]),
+          ...(resume ? ["--conversation", resume] : []),
           ...(onStdin ? ["--input-format", "stream-json", "-p", ""] : ["-p", prompt]),
         ],
         ...(onStdin
           ? { stdin: `${JSON.stringify({ event: "user", message: { content: prompt } })}\n` }
           : {}),
         json,
+        ...(resume ? { sessionId: resume } : {}),
       };
     }
     default:
@@ -343,12 +379,18 @@ export function createCliAdapter(
     const agent = Boolean(input.folder);
     const usageFile = backend.adapter === "copilot" ? usageFilePath() : undefined;
     const mcpConfig = input.folder ? path.join(input.folder, ".mcp.json") : "";
-    const { args, stdin, json, env } = buildInvocation(
+    const session = agent ? input.session : undefined;
+    // A session carried on has the conversation and instructions already, so it gets the new turn.
+    const prompt = session?.id
+      ? (input.messages.at(-1)?.content ?? "")
+      : flatten(input.messages, input.instructions);
+    const { args, stdin, json, env, sessionId } = buildInvocation(
       backend,
-      flatten(input.messages, input.instructions),
+      prompt,
       input.effort,
       agent,
       input.unattended ? { mcpConfig: existsSync(mcpConfig) ? mcpConfig : undefined } : undefined,
+      session,
       usageFile,
     );
     const command = backend.command ?? backend.adapter;
@@ -388,6 +430,15 @@ export function createCliAdapter(
     if (input.signal.aborted) stop();
 
     const stream = json ? new AgentStream(backend.adapter, input.folder) : null;
+    /** The session's id once it has been reported, reported only for a session that is kept. */
+    let reported = sessionId;
+    const events = (parsed: StreamEvent[]): OutputEvent[] =>
+      parsed.filter((event) => {
+        if (event.type !== "session") return true;
+        if (!session || reported) return false;
+        reported = event.id;
+        return true;
+      });
     let held = "";
     let released = false;
     // Usage goes out as it arrives, so a caller that cancels still has what was reported by then.
@@ -398,11 +449,12 @@ export function createCliAdapter(
       return [{ type: "usage" as const, ...usage }];
     };
     try {
+      if (sessionId) yield { type: "session", id: sessionId };
       child.stdout.setEncoding("utf8");
       for await (const chunk of child.stdout as AsyncIterable<string>) {
         const clean = chunk.replace(ANSI, "");
         if (stream) {
-          yield* stream.push(clean);
+          yield* events(stream.push(clean));
           yield* usageEvent(stream.usage);
           continue;
         }
@@ -425,7 +477,7 @@ export function createCliAdapter(
       if (timedOut) throw new BackendError("timeout", `${command} timed out`);
       if (spawnError) throw new BackendError("unavailable", `Could not start ${command}`);
       if (outcome) {
-        yield* outcome.steps;
+        yield* events(outcome.steps);
         const { text } = outcome;
         if (code !== 0 || outcome.fatal || (!text.trim() && outcome.errors.length)) {
           throw classifyFailure(`${outcome.errors.join("\n")}\n${stderr}\n${text}`, command, code);
@@ -450,4 +502,99 @@ export function createCliAdapter(
       if (usageFile) rmSync(usageFile, { force: true });
     }
   };
+}
+
+/** What a session id may look like, so one can never name a path outside a CLI's folders. */
+const SESSION_ID = /^[\w-]{1,128}$/;
+/** How long a CLI gets to delete a session. */
+const FORGET_TIMEOUT_MS = 30_000;
+
+export interface ForgetOptions {
+  spawn?: SpawnFn;
+  /** The environment the CLI ran in, before the backend's own variables. */
+  env?: Record<string, string | undefined>;
+  /** The home folder, where a CLI keeps its state unless its variable says otherwise. */
+  home?: string;
+}
+
+/** Runs a CLI to its end, or to its timeout, without minding how it ends. */
+function runQuietly(
+  spawn: SpawnFn,
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+): Promise<void> {
+  return new Promise((resolve) => {
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(command, args, { cwd: sandboxDir(), env, windowsHide: true });
+    } catch {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => killTree(child), FORGET_TIMEOUT_MS);
+    timer.unref();
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    child.on("error", done);
+    child.on("close", done);
+    child.stdin.on("error", () => {});
+    child.stdin.end();
+    child.stdout.resume();
+    child.stderr.resume();
+  });
+}
+
+/**
+ * Deletes a session an agent run kept (see GenerateInput's `session`), so it doesn't stay in the
+ * user's own resume lists. Claude Code's and Copilot's are files in their state folders; Codex and
+ * Antigravity delete their own. A session that's already gone, or that can't be deleted, is left
+ * as it is: this never fails.
+ */
+export async function forgetCliSession(
+  backend: Backend,
+  id: string,
+  options: ForgetOptions = {},
+): Promise<void> {
+  if (!SESSION_ID.test(id)) return;
+  const env = childEnv(backend, options.env ?? process.env);
+  const home = options.home ?? os.homedir();
+  const spawn = options.spawn ?? (crossSpawn as unknown as SpawnFn);
+  const command = backend.command ?? backend.adapter;
+  try {
+    switch (backend.adapter) {
+      case "claude-cli": {
+        // Each folder Claude Code runs in has its own project folder, named after the path.
+        const projects = path.join(env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), "projects");
+        let names: string[] = [];
+        try {
+          names = readdirSync(projects);
+        } catch {
+          return;
+        }
+        for (const name of names) {
+          rmSync(path.join(projects, name, `${id}.jsonl`), { force: true });
+          rmSync(path.join(projects, name, id), { recursive: true, force: true });
+        }
+        return;
+      }
+      case "copilot": {
+        const state = path.join(env.COPILOT_HOME || path.join(home, ".copilot"), "session-state");
+        rmSync(path.join(state, id), { recursive: true, force: true });
+        return;
+      }
+      case "codex":
+        await runQuietly(spawn, command, ["delete", "--force", id], env);
+        return;
+      case "agy":
+        await runQuietly(spawn, command, ["conversations", "clean", "--yes", id], env);
+        return;
+      default:
+        return;
+    }
+  } catch {
+    // Left for the CLI's own cleanup.
+  }
 }
