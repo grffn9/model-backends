@@ -177,6 +177,61 @@ test("agent invocations ask each CLI for its JSON stream; Antigravity and Copilo
   assert.match(args("copilot", false), /^-s /);
 });
 
+const LEAN_FLAGS = [
+  "--exclude-dynamic-system-prompt-sections",
+  "--settings",
+  "--strict-mcp-config",
+];
+
+test("an unattended Claude Code agent runs lean: shared cache, default style, the repo's MCP only", () => {
+  const backend = makeBackend({ id: "c", adapter: "claude-cli" });
+  const mcpConfig = path.join(FOLDER, ".mcp.json");
+  const { args } = buildInvocation(backend, "hi", undefined, true, { mcpConfig });
+  assert.ok(args.includes("--exclude-dynamic-system-prompt-sections"));
+  assert.deepEqual(JSON.parse(args[args.indexOf("--settings") + 1] ?? "{}"), {
+    outputStyle: "default",
+  });
+  assert.ok(args.includes("--strict-mcp-config"));
+  assert.equal(args[args.indexOf("--mcp-config") + 1], mcpConfig);
+  // Still an agent: tools on, JSON steps, and nothing that drops the user's hooks or CLAUDE.md.
+  assert.ok(args.includes("--dangerously-skip-permissions"));
+  assert.match(args.join(" "), /--output-format stream-json --verbose/);
+  assert.ok(!args.includes("--bare"));
+  assert.ok(!args.includes("--setting-sources"));
+
+  // A repo with no .mcp.json gets no MCP servers at all.
+  const bare = buildInvocation(backend, "hi", undefined, true, {}).args;
+  assert.ok(bare.includes("--strict-mcp-config"));
+  assert.ok(!bare.includes("--mcp-config"));
+});
+
+test("an interactive agent keeps the user's full Claude Code setup", () => {
+  const { args } = buildInvocation(
+    makeBackend({ id: "c", adapter: "claude-cli" }),
+    "hi",
+    undefined,
+    true,
+  );
+  for (const flag of [...LEAN_FLAGS, "--mcp-config"]) assert.ok(!args.includes(flag), flag);
+});
+
+test("unattended changes nothing for chats or other CLIs", () => {
+  const lean = { mcpConfig: path.join(FOLDER, ".mcp.json") };
+  const claude = makeBackend({ id: "c", adapter: "claude-cli" });
+  assert.deepEqual(
+    buildInvocation(claude, "hi", undefined, false, lean),
+    buildInvocation(claude, "hi", undefined, false),
+  );
+  for (const adapter of ["agy", "codex", "copilot"] as const) {
+    const backend = makeBackend({ id: "c", adapter });
+    assert.deepEqual(
+      buildInvocation(backend, "hi", undefined, true, lean),
+      buildInvocation(backend, "hi", undefined, true),
+      adapter,
+    );
+  }
+});
+
 /** Runs a Node script that prints a sample slowly, in place of the real CLI. */
 function printsSample(text: string, exitCode = 0): SpawnFn {
   const script = `
@@ -191,13 +246,19 @@ function printsSample(text: string, exitCode = 0): SpawnFn {
     spawn(process.execPath, ["-e", script], options)) as SpawnFn;
 }
 
-async function drainAgent(spawnFn: SpawnFn, adapter: AdapterName, folder: string) {
+async function drainAgent(
+  spawnFn: SpawnFn,
+  adapter: AdapterName,
+  folder: string,
+  unattended?: boolean,
+) {
   const events: OutputEvent[] = [];
   const run = createCliAdapter(spawnFn)(makeBackend({ id: "c", adapter }), {
     messages: [{ role: "user", content: "hello" }],
     attachments: [],
     signal: new AbortController().signal,
     folder,
+    unattended,
   });
   for await (const event of run) events.push(event);
   return events;
@@ -247,6 +308,30 @@ test("Claude Code agents run commands in the foreground, since -p exits before b
       const agent = buildInvocation(makeBackend({ id: "c", adapter }), "hi", undefined, true);
       assert.equal(agent.env, undefined, adapter);
     }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("an unattended run loads MCP servers from the folder's own .mcp.json, when it has one", async () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-agent-"));
+  try {
+    const calls: string[][] = [];
+    const recording: SpawnFn = (command, args, options) => {
+      calls.push(args);
+      return printsSample(sample("claude.jsonl", folder))(command, args, options);
+    };
+    await drainAgent(recording, "claude-cli", folder, true);
+    writeFileSync(path.join(folder, ".mcp.json"), JSON.stringify({ mcpServers: {} }));
+    await drainAgent(recording, "claude-cli", folder, true);
+    await drainAgent(recording, "claude-cli", folder);
+
+    const [without, withFile, interactive] = calls;
+    assert.ok(without?.includes("--strict-mcp-config"));
+    assert.ok(!without?.includes("--mcp-config"));
+    assert.equal(withFile?.[withFile.indexOf("--mcp-config") + 1], path.join(folder, ".mcp.json"));
+    assert.ok(!interactive?.includes("--strict-mcp-config"));
+    assert.ok(!interactive?.includes("--exclude-dynamic-system-prompt-sections"));
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
@@ -407,7 +492,14 @@ test("chats ask Claude Code and Codex for JSON, and Copilot for a usage file", (
   assert.ok(codex.args.includes("--json"));
   assert.equal(codex.json, true);
   for (const agent of [false, true]) {
-    const copilot = buildInvocation(backend("copilot"), "hi", undefined, agent, "usage.json");
+    const copilot = buildInvocation(
+      backend("copilot"),
+      "hi",
+      undefined,
+      agent,
+      undefined,
+      "usage.json",
+    );
     assert.match(copilot.args.join(" "), /--usage-output-file usage\.json/);
   }
 });
