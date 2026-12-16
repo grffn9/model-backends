@@ -44,10 +44,15 @@ const CLAUDE_DEFAULT_STYLE = JSON.stringify({ outputStyle: "default" });
 /** Held back so a short "limit reached" reply on exit 0 is not shown as an answer. */
 const HOLD_BACK_CHARS = 400;
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
-/** Antigravity says "Individual quota reached … RESOURCE_EXHAUSTED (code 429)". */
+/**
+ * Antigravity says "Individual quota reached … RESOURCE_EXHAUSTED (code 429)". Claude Code says
+ * "You've hit your session limit", "You've hit your Opus limit" or "You've reached your Fable limit
+ * for this week" (test/fixtures/claude-limit-errors.json).
+ */
 const RATE_LIMIT =
-  /usage limit|rate limit|limit reached|hit your limit|quota (?:exceeded|exhausted|reached)|resource_exhausted|exceeded your [\w -]{0,30}(?:quota|limit)|too many requests|out of (?:credits|premium requests)|spend cap/i;
-const MONTHLY_LIMIT = /monthly (?:quota|limit)/i;
+  /usage limit|rate limit|limit reached|(?:hit|reached) your [\w' -]{0,30}?\blimit\b|quota (?:exceeded|exhausted|reached)|resource_exhausted|exceeded your [\w -]{0,30}(?:quota|limit)|too many requests|out of (?:credits|premium requests)|spend cap/i;
+/** Copilot's "monthly quota" and Claude Code's "monthly spend limit". */
+const MONTHLY_LIMIT = /monthly (?:spend )?(?:quota|limit)/i;
 /** A Go-style duration, as in Antigravity's "Resets in 4h48m33s". */
 const RESETS_IN = /resets in (?=\d)(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)s)?/i;
 /**
