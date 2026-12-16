@@ -50,6 +50,13 @@ const RATE_LIMIT =
 const MONTHLY_LIMIT = /monthly (?:quota|limit)/i;
 /** A Go-style duration, as in Antigravity's "Resets in 4h48m33s". */
 const RESETS_IN = /resets in (?=\d)(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)s)?/i;
+/**
+ * Codex's reset time, in the machine's local time: "try again at 3:04 PM" when it is today, else
+ * "try again at Jan 5th, 2027 3:04 PM" (`format_retry_timestamp` in codex-rs/protocol/src/error.rs).
+ */
+const TRY_AGAIN_AT =
+  /try again at (?:([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) )?(\d{1,2}):(\d{2}) ([AP]M)\b/i;
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const AUTH =
   /not logged in|please log ?in|sign in again|run .*login|unauthori[sz]ed|authentication (?:failed|required)|invalid api key/i;
 
@@ -370,6 +377,30 @@ function resetsInMs(output: string): number | undefined {
   return ms > 0 ? Math.round(ms) : undefined;
 }
 
+/**
+ * How long until the local time Codex gives, as in "try again at 3:04 PM". A time alone that has
+ * already passed today means tomorrow; a past or impossible date, or any other form, gives nothing.
+ */
+function tryAgainAtMs(output: string, now: number): number | undefined {
+  const match = TRY_AGAIN_AT.exec(output);
+  if (!match) return undefined;
+  const [, monthName, day, year, hourText, minuteText, meridiem = ""] = match;
+  const hour12 = Number(hourText);
+  const minute = Number(minuteText);
+  if (hour12 < 1 || hour12 > 12 || minute > 59) return undefined;
+  const hour = (hour12 % 12) + (meridiem.toUpperCase() === "PM" ? 12 : 0);
+  if (monthName === undefined) {
+    const reset = new Date(now);
+    reset.setHours(hour, minute, 0, 0);
+    if (reset.getTime() <= now) reset.setDate(reset.getDate() + 1);
+    return reset.getTime() - now;
+  }
+  const month = MONTHS.indexOf(monthName.toLowerCase());
+  const reset = new Date(Number(year), month, Number(day), hour, minute);
+  const valid = month >= 0 && reset.getMonth() === month && reset.getDate() === Number(day);
+  return valid && reset.getTime() > now ? reset.getTime() - now : undefined;
+}
+
 export function classifyFailure(
   output: string,
   command: string,
@@ -382,7 +413,9 @@ export function classifyFailure(
     return new BackendError(
       "rate_limit",
       message,
-      resetsInMs(output) ?? (MONTHLY_LIMIT.test(output) ? msUntilNextMonth(now) : undefined),
+      resetsInMs(output) ??
+        tryAgainAtMs(output, now) ??
+        (MONTHLY_LIMIT.test(output) ? msUntilNextMonth(now) : undefined),
     );
   }
   if (AUTH.test(output)) return new BackendError("auth", message);

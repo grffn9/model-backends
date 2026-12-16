@@ -323,6 +323,66 @@ test("Antigravity's quota error is a rate limit that lasts until the reset it re
   assert.equal(classifyFailure("Quota reached. Resets in 2m.", "agy", 3).retryAfterMs, 120_000);
 });
 
+test('Codex\'s "try again at" time sets the pause, in local time', () => {
+  const now = new Date(2026, 11, 16, 10, 30).getTime();
+  const retryAt = (stderr: string) => {
+    const error = classifyFailure(stderr, "codex", 1, now);
+    assert.equal(error.kind, "rate_limit");
+    return error.retryAfterMs === undefined ? undefined : now + error.retryAfterMs;
+  };
+  assert.equal(
+    retryAt(
+      "ERROR: You’ve hit your usage limit for gpt-5.3-codex-spark. Switch to another model now, or try again at 3:04 PM.",
+    ),
+    new Date(2026, 11, 16, 15, 4).getTime(),
+  );
+  assert.equal(
+    retryAt("ERROR: You’ve hit your usage limit. Try again at 11:15 AM."),
+    new Date(2026, 11, 16, 11, 15).getTime(),
+  );
+  assert.equal(
+    retryAt("You’ve hit your usage limit. Try again at 12:05 PM."),
+    new Date(2026, 11, 16, 12, 5).getTime(),
+  );
+});
+
+test("a Codex time already past today rolls to the next day", () => {
+  const now = new Date(2026, 11, 31, 23, 50).getTime();
+  const error = classifyFailure(
+    "You’ve hit your usage limit. Try again at 12:10 AM.",
+    "codex",
+    1,
+    now,
+  );
+  assert.equal(now + (error.retryAfterMs ?? 0), new Date(2027, 0, 1, 0, 10).getTime());
+});
+
+test("a Codex reset on another day pauses until that date and time", () => {
+  const now = new Date(2026, 11, 16, 10, 30).getTime();
+  const at = (when: string) =>
+    classifyFailure(`You’ve hit your usage limit. Try again at ${when}.`, "codex", 1, now)
+      .retryAfterMs;
+  assert.equal(now + (at("Dec 22nd, 2026 9:41 PM") ?? 0), new Date(2026, 11, 22, 21, 41).getTime());
+  assert.equal(now + (at("Jan 1st, 2027 12:00 AM") ?? 0), new Date(2027, 0, 1, 0, 0).getTime());
+  // Read as a whole date, never as "9:41 PM" today.
+  assert.equal(at("Dec 1st, 2026 9:41 PM"), undefined);
+  assert.equal(at("Feb 30th, 2027 9:41 PM"), undefined);
+});
+
+test("an unknown Codex reset form is left to the default cooldown", () => {
+  const now = new Date(2026, 11, 16, 10, 30).getTime();
+  const at = (when: string) =>
+    classifyFailure(`You’ve hit your usage limit. Try again at ${when}.`, "codex", 1, now)
+      .retryAfterMs;
+  assert.equal(at("Monday 3:04 PM"), undefined);
+  assert.equal(at("15:04"), undefined);
+  assert.equal(at("13:04 PM"), undefined);
+  assert.equal(
+    classifyFailure("You’ve hit your usage limit. Try again later.", "codex", 1, now).retryAfterMs,
+    undefined,
+  );
+});
+
 test("a monthly quota error pauses until the next month", () => {
   const now = Date.UTC(2026, 10, 23, 12);
   const error = classifyFailure("You have exceeded your monthly quota", "copilot", 1, now);
