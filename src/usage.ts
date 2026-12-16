@@ -13,6 +13,8 @@ const ROLLING_MS: Record<Exclude<LimitWindow, "month">, number> = {
 
 /** Calls that consumed quota. Failed calls with no output are logged but not counted. */
 const COUNTED = "('ok','partial')";
+/** Calls that consumed quota, or may have: a call cut off can be billed for what it had used. */
+const MAY_HAVE_COST = "('ok','partial','cancelled','timeout')";
 
 export interface CallRecord {
   ts: number;
@@ -20,13 +22,100 @@ export interface CallRecord {
   backend: string;
   task: string;
   status: string;
+  /** All input tokens, the cache included. */
   inputTokens: number;
+  /** All output tokens, reasoning included. */
   outputTokens: number;
   usd: number;
   weight: number;
   latencyMs: number;
+  /** The tokens are a guess, since the provider reported none. */
   estimated: boolean;
+  /** Details the provider reported, as in TokenUsage. Unset when it didn't give them. */
+  cachedInputTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+  /** The cost the provider or CLI put on the call, apart from usd, which is what counts. */
+  costUsd?: number;
+  credits?: number;
+  /**
+   * What the call was for, chosen by the app, such as one build it runs, and the part of that it
+   * was, such as "plan". Labels only: never prompt text.
+   */
+  job?: string;
+  stage?: string;
 }
+
+/** One stage of one job: what its calls reported, summed. */
+export interface JobUsage {
+  job: string;
+  stage: string;
+  /** Calls that reported their usage, which the sums cover. */
+  calls: number;
+  /** Calls that used quota, or may have, and reported nothing, so they aren't in the sums. */
+  unreported: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  /** Summed over the calls that reported one; null when none did. */
+  costUsd: number | null;
+  credits: number | null;
+}
+
+/** Columns added after the first release, so a ledger from before gains them when opened. */
+const ADDED_COLUMNS: [string, string][] = [
+  ["cached_input_tokens", "INTEGER"],
+  ["cache_write_tokens", "INTEGER"],
+  ["reasoning_tokens", "INTEGER"],
+  ["cost_usd", "REAL"],
+  ["credits", "REAL"],
+  ["job", "TEXT"],
+  ["stage", "TEXT"],
+];
+
+interface CallRow extends Omit<
+  CallRecord,
+  | "estimated"
+  | "cachedInputTokens"
+  | "cacheWriteTokens"
+  | "reasoningTokens"
+  | "costUsd"
+  | "credits"
+  | "job"
+  | "stage"
+> {
+  estimated: number;
+  cachedInputTokens: number | null;
+  cacheWriteTokens: number | null;
+  reasoningTokens: number | null;
+  costUsd: number | null;
+  credits: number | null;
+  job: string | null;
+  stage: string | null;
+}
+
+const OPTIONAL = [
+  "cachedInputTokens",
+  "cacheWriteTokens",
+  "reasoningTokens",
+  "costUsd",
+  "credits",
+  "job",
+  "stage",
+] as const;
+
+function fromRow(row: CallRow): CallRecord {
+  const { estimated, ...rest } = row;
+  const call: CallRecord = { ...rest, estimated: estimated === 1 } as CallRecord;
+  for (const key of OPTIONAL) {
+    if (row[key] === null) delete call[key];
+  }
+  return call;
+}
+
+const round = (value: number | undefined) => (value === undefined ? null : Math.round(value));
 
 interface WindowRow {
   requests: number | null;
@@ -84,6 +173,15 @@ export class UsageLedger {
         reason TEXT NOT NULL
       );
     `);
+    const columns = new Set(
+      (this.db.prepare("PRAGMA table_info(calls)").all() as { name: string }[]).map(
+        (column) => column.name,
+      ),
+    );
+    for (const [name, type] of ADDED_COLUMNS) {
+      if (!columns.has(name)) this.db.exec(`ALTER TABLE calls ADD COLUMN ${name} ${type}`);
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS calls_job ON calls (job, stage)");
   }
 
   record(call: CallRecord): void {
@@ -91,8 +189,9 @@ export class UsageLedger {
       .prepare(
         `INSERT INTO calls
           (ts, account, backend, task, status, input_tokens, output_tokens, usd, weight,
-           latency_ms, estimated)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           latency_ms, estimated, cached_input_tokens, cache_write_tokens, reasoning_tokens,
+           cost_usd, credits, job, stage)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         call.ts,
@@ -106,6 +205,13 @@ export class UsageLedger {
         call.weight,
         Math.round(call.latencyMs),
         call.estimated ? 1 : 0,
+        round(call.cachedInputTokens),
+        round(call.cacheWriteTokens),
+        round(call.reasoningTokens),
+        call.costUsd ?? null,
+        call.credits ?? null,
+        call.job ?? null,
+        call.stage ?? null,
       );
   }
 
@@ -188,11 +294,44 @@ export class UsageLedger {
     const rows = this.db
       .prepare(
         `SELECT ts, account, backend, task, status, input_tokens AS inputTokens,
-                output_tokens AS outputTokens, usd, weight, latency_ms AS latencyMs, estimated
+                output_tokens AS outputTokens, usd, weight, latency_ms AS latencyMs, estimated,
+                cached_input_tokens AS cachedInputTokens, cache_write_tokens AS cacheWriteTokens,
+                reasoning_tokens AS reasoningTokens, cost_usd AS costUsd, credits, job, stage
          FROM calls ORDER BY id DESC LIMIT ?`,
       )
-      .all(limit) as unknown as (Omit<CallRecord, "estimated"> & { estimated: number })[];
-    return rows.map((row) => ({ ...row, estimated: row.estimated === 1 }));
+      .all(limit) as unknown as CallRow[];
+    return rows.map(fromRow);
+  }
+
+  /**
+   * What each job's calls reported, by stage, for the jobs named or, with none named, every job.
+   * Only calls that reported their usage are summed; the rest are counted as unreported.
+   */
+  jobUsage(jobs?: string[]): JobUsage[] {
+    if (jobs && !jobs.length) return [];
+    const reported = `estimated = 0 AND status IN ${MAY_HAVE_COST}`;
+    const sum = (column: string) => `COALESCE(SUM(CASE WHEN ${reported} THEN ${column} END), 0)`;
+    return this.db
+      .prepare(
+        `SELECT job, COALESCE(stage, '') AS stage,
+                SUM(CASE WHEN ${reported} THEN 1 ELSE 0 END) AS calls,
+                SUM(CASE WHEN estimated = 1 AND status IN ${MAY_HAVE_COST} THEN 1 ELSE 0 END)
+                  AS unreported,
+                ${sum("input_tokens")} AS inputTokens,
+                ${sum("cached_input_tokens")} AS cachedInputTokens,
+                ${sum("cache_write_tokens")} AS cacheWriteTokens,
+                ${sum("output_tokens")} AS outputTokens,
+                ${sum("reasoning_tokens")} AS reasoningTokens,
+                SUM(CASE WHEN ${reported} THEN cost_usd END) AS costUsd,
+                SUM(CASE WHEN ${reported} THEN credits END) AS credits
+         FROM calls
+         WHERE job IS NOT NULL ${jobs ? `AND job IN (${jobs.map(() => "?").join(", ")})` : ""}
+         GROUP BY job, COALESCE(stage, '')
+         HAVING calls > 0 OR unreported > 0
+         ORDER BY job, stage`,
+      )
+      .all(...(jobs ?? []))
+      .map((row) => ({ ...row }) as unknown as JobUsage);
   }
 
   close(): void {

@@ -1,13 +1,13 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
 import { withoutSecrets } from "../secret-env.ts";
-import { AgentStream } from "./agent-stream.ts";
+import { AgentStream, parseCopilotUsage, usageSince } from "./agent-stream.ts";
 import type { StreamEvent } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
 import type {
@@ -17,6 +17,7 @@ import type {
   Effort,
   GenerateInput,
   OutputEvent,
+  TokenUsage,
 } from "../types.ts";
 
 /**
@@ -140,7 +141,9 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * invocation runs in a folder the user picked, with tools on and approvals skipped, since no
  * one is there to approve them; it uses the CLI's own setup, as running it there by hand would.
  * Agents print JSON lines, so each step can be shown as it happens (see agent-stream.ts);
- * `json` says the CLI will print them. `env` is added to the CLI's environment.
+ * `json` says the CLI will print them. Claude Code and Codex chats print JSON too, for the usage
+ * it carries; they print their answer whole either way. Copilot writes its usage to `usageFile`.
+ * `env` is added to the CLI's environment.
  *
  * `unattended` is for an agent run no one reads, such as an automated build. Claude Code then
  * uses its default output style rather than one the user wrote for chat, loads MCP servers only
@@ -160,6 +163,7 @@ export function buildInvocation(
   agent = false,
   unattended?: { mcpConfig?: string },
   session?: GenerateInput["session"],
+  usageFile?: string,
 ): {
   args: string[];
   stdin?: string;
@@ -187,6 +191,7 @@ export function buildInvocation(
           model,
           ...effortArgs("--reasoning-effort"),
           ...(named ? ["--session-id", named] : []),
+          ...(usageFile ? ["--usage-output-file", usageFile] : []),
         ],
         stdin: prompt,
         json: agent,
@@ -203,7 +208,7 @@ export function buildInvocation(
             ? ["--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"]
             : [
                 "--output-format",
-                "text",
+                "json",
                 "--tools",
                 "",
                 "--strict-mcp-config",
@@ -226,7 +231,7 @@ export function buildInvocation(
               : ["--session-id", named]),
         ],
         stdin: prompt,
-        json: agent,
+        json: true,
         ...(agent ? { env: CLAUDE_AGENT_ENV } : {}),
         ...(named ? { sessionId: named } : {}),
       };
@@ -240,8 +245,9 @@ export function buildInvocation(
           "--model",
           model,
           ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : []),
+          "--json",
           ...(agent
-            ? ["--json", "--dangerously-bypass-approvals-and-sandbox"]
+            ? ["--dangerously-bypass-approvals-and-sandbox"]
             : [
                 ...CODEX_TOOLS_OFF.flatMap((setting) => ["-c", setting]),
                 "--sandbox",
@@ -259,7 +265,7 @@ export function buildInvocation(
           "-",
         ],
         stdin: prompt,
-        json: agent,
+        json: true,
         ...(resume ? { sessionId: resume } : {}),
       };
     case "agy": {
@@ -297,6 +303,40 @@ function sandboxDir(): string {
   const folder = path.join(os.tmpdir(), "model-backends-sandbox");
   mkdirSync(folder, { recursive: true });
   return folder;
+}
+
+/** A new file for Copilot to write one run's usage to, outside the folder it works in. */
+function usageFilePath(): string {
+  const folder = path.join(os.tmpdir(), "model-backends-usage");
+  mkdirSync(folder, { recursive: true });
+  return path.join(folder, `${randomUUID()}.json`);
+}
+
+/**
+ * Each kept session's last reported usage. A CLI carrying on a session reports the whole session's
+ * usage, earlier runs included, so a run's own share is what it added since the last total. The
+ * most recent sessions are kept, and a session whose last total isn't here reports no usage.
+ */
+const sessionUsage = new Map<string, TokenUsage>();
+const SESSIONS_REMEMBERED = 500;
+
+function rememberUsage(id: string, total: TokenUsage): void {
+  sessionUsage.delete(id);
+  sessionUsage.set(id, total);
+  if (sessionUsage.size > SESSIONS_REMEMBERED) {
+    sessionUsage.delete(sessionUsage.keys().next().value as string);
+  }
+}
+
+/** The usage Copilot wrote, or null when it wrote none. The file is removed either way. */
+function readUsageFile(file: string): TokenUsage | null {
+  try {
+    return parseCopilotUsage(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  } finally {
+    rmSync(file, { force: true });
+  }
 }
 
 function killTree(child: ChildProcessWithoutNullStreams): void {
@@ -353,6 +393,7 @@ export function createCliAdapter(
       throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
     }
     const agent = Boolean(input.folder);
+    const usageFile = backend.adapter === "copilot" ? usageFilePath() : undefined;
     const mcpConfig = input.folder ? path.join(input.folder, ".mcp.json") : "";
     const session = agent ? input.session : undefined;
     // A session carried on has the conversation and instructions already, so it gets the new turn.
@@ -366,6 +407,7 @@ export function createCliAdapter(
       agent,
       input.unattended ? { mcpConfig: existsSync(mcpConfig) ? mcpConfig : undefined } : undefined,
       session,
+      usageFile,
     );
     const command = backend.command ?? backend.adapter;
     const child = spawn(command, args, {
@@ -415,6 +457,15 @@ export function createCliAdapter(
       });
     let held = "";
     let released = false;
+    // Usage goes out as it arrives, so a caller that cancels still has what was reported by then.
+    let lastUsage: TokenUsage | null = null;
+    const earlier = session?.id ? sessionUsage.get(session.id) : undefined;
+    const usageEvent = (usage: TokenUsage | null) => {
+      if (!usage || usage === lastUsage) return [];
+      lastUsage = usage;
+      const own = !session?.id ? usage : earlier ? usageSince(usage, earlier) : null;
+      return own ? [{ type: "usage" as const, ...own }] : [];
+    };
     try {
       if (sessionId) yield { type: "session", id: sessionId };
       child.stdout.setEncoding("utf8");
@@ -422,6 +473,7 @@ export function createCliAdapter(
         const clean = chunk.replace(ANSI, "");
         if (stream) {
           yield* events(stream.push(clean));
+          yield* usageEvent(stream.usage);
           continue;
         }
         if (released) {
@@ -435,12 +487,16 @@ export function createCliAdapter(
         }
       }
       const code = await closed;
+      const outcome = stream?.finish();
+      // Copilot's file has every model's tokens and its credits; its stream has neither.
+      const total = (usageFile && readUsageFile(usageFile)) || (outcome?.usage ?? null);
+      yield* usageEvent(total);
+      if (total && reported) rememberUsage(reported, total);
 
       if (input.signal.aborted) throw new BackendError("cancelled", "Request cancelled");
       if (timedOut) throw new BackendError("timeout", `${command} timed out`);
       if (spawnError) throw new BackendError("unavailable", `Could not start ${command}`);
-      if (stream) {
-        const outcome = stream.finish();
+      if (outcome) {
         yield* events(outcome.steps);
         const { text } = outcome;
         if (code !== 0 || outcome.fatal || (!text.trim() && outcome.errors.length)) {
@@ -463,6 +519,7 @@ export function createCliAdapter(
       clearTimeout(timer);
       input.signal.removeEventListener("abort", stop);
       if (child.exitCode === null && child.signalCode === null) stop();
+      if (usageFile) rmSync(usageFile, { force: true });
     }
   };
 }

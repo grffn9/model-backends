@@ -143,6 +143,30 @@ export interface StepEvent {
   summary: string;
 }
 
+/**
+ * Tokens a call used, as its provider reports them. The details are set only where the provider
+ * gives them, so a missing one is unknown rather than none.
+ */
+export interface TokenUsage {
+  /** Every input token, including those read from or written to the prompt cache. */
+  inputTokens: number;
+  /** Every output token, including reasoning. */
+  outputTokens: number;
+  /** Input tokens read from the prompt cache, out of inputTokens. */
+  cachedInputTokens?: number;
+  /** Input tokens written to the prompt cache, out of inputTokens. */
+  cacheWriteTokens?: number;
+  /** Reasoning or thinking tokens, out of outputTokens. */
+  reasoningTokens?: number;
+  /**
+   * The cost the provider or CLI puts on the call, in USD. Claude Code gives it at list price,
+   * even on a plan that bills nothing per call.
+   */
+  costUsd?: number;
+  /** Copilot AI credits the call used. */
+  credits?: number;
+}
+
 /** The id of the CLI session an agent run keeps, reported when it is known. Not output. */
 export interface SessionEvent {
   type: "session";
@@ -159,7 +183,7 @@ export type OutputEvent =
    * several times, so keep only the last one. After a call is cut off it can be short of what the
    * provider bills: Claude, for one, reports its thinking only at the end.
    */
-  | { type: "usage"; inputTokens: number; outputTokens: number };
+  | ({ type: "usage" } & TokenUsage);
 
 export type Adapter = (backend: Backend, input: GenerateInput) => AsyncIterable<OutputEvent>;
 

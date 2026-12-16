@@ -68,6 +68,21 @@ for await (const event of runWithFallback({
 | `withoutSecrets`                                     | Strips API keys and OAuth client secrets from a child process environment, so a subscription CLI is never billed as API.                                                                                                                                                                |
 | `BackendError`                                       | Every failure has a `kind`: `rate_limit`, `auth`, `unavailable`, `timeout`, `bad_request`, `refused` or `cancelled`.                                                                                                                                                                    |
 
+## Token usage
+
+Every adapter yields a `usage` event with the tokens its provider reported: `inputTokens` (cache reads and writes included) and `outputTokens` (reasoning included), plus `cachedInputTokens`, `cacheWriteTokens`, `reasoningTokens`, `costUsd` and Copilot AI `credits` where the provider gives them. A call with no `usage` event reported nothing, so any count for it is a guess.
+
+| CLI         | Where its usage comes from                                                                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | The `result` message, chat (`--output-format json`) and agent mode alike: `modelUsage` summed over every model, and `total_cost_usd`. |
+| Codex       | The last `turn.completed` event (`--json`, chat and agent mode), which has every turn so far.                                         |
+| Copilot     | The file `--usage-output-file` writes when the run ends: tokens per model and `totalNanoAiu` (10^9 to an AI credit).                  |
+| Antigravity | The `result` event of `--output-format stream-json`: agent mode, and chats long enough to go on stdin. Shorter chats report nothing.  |
+
+A session that is carried on (see `session`) is reported differently: Claude Code, Codex and Copilot then report the whole session's usage, earlier runs included. The adapter keeps each kept session's last total in memory and reports only what a run added since. A run that carries on a session it has no total for, such as the first after a restart, reports no usage rather than the session's.
+
+`UsageLedger.record` keeps the details, plus an optional `job` and `stage` you choose, such as a build and its step. `jobUsage(jobs)` sums each job's calls by stage from the ones that reported usage, and counts the ones that didn't.
+
 ## Connect each person's own AI
 
 For an app several people share, where each brings their own AI instead of spending the host's. The app keeps each person's keys and logins itself (encrypted, per user); these helpers recognize, check and obtain them, and run that person on them.
