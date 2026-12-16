@@ -75,7 +75,7 @@ export type {
   ProviderKey,
 } from "./providers.ts";
 export { UsageLedger, windowStart } from "./usage.ts";
-export type { CallRecord } from "./usage.ts";
+export type { CallRecord, JobUsage } from "./usage.ts";
 export {
   LiveUsage,
   LiveUsageError,
@@ -121,5 +121,5 @@ export {
   flatten,
 } from "./adapters/cli.ts";
 export type { SpawnFn } from "./adapters/cli.ts";
-export { AgentStream, describeTool } from "./adapters/agent-stream.ts";
+export { AgentStream, describeTool, parseCopilotUsage } from "./adapters/agent-stream.ts";
 export { errorFromFetch, errorFromStatus, parseRetryAfter, readSse } from "./adapters/http.ts";
