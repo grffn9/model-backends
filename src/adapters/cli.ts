@@ -7,7 +7,7 @@ import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
 import { withoutSecrets } from "../secret-env.ts";
-import { AgentStream, parseCopilotUsage } from "./agent-stream.ts";
+import { AgentStream, parseCopilotUsage, usageSince } from "./agent-stream.ts";
 import type { StreamEvent } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
 import type {
@@ -312,6 +312,22 @@ function usageFilePath(): string {
   return path.join(folder, `${randomUUID()}.json`);
 }
 
+/**
+ * Each kept session's last reported usage. A CLI carrying on a session reports the whole session's
+ * usage, earlier runs included, so a run's own share is what it added since the last total. The
+ * most recent sessions are kept, and a session whose last total isn't here reports no usage.
+ */
+const sessionUsage = new Map<string, TokenUsage>();
+const SESSIONS_REMEMBERED = 500;
+
+function rememberUsage(id: string, total: TokenUsage): void {
+  sessionUsage.delete(id);
+  sessionUsage.set(id, total);
+  if (sessionUsage.size > SESSIONS_REMEMBERED) {
+    sessionUsage.delete(sessionUsage.keys().next().value as string);
+  }
+}
+
 /** The usage Copilot wrote, or null when it wrote none. The file is removed either way. */
 function readUsageFile(file: string): TokenUsage | null {
   try {
@@ -443,10 +459,12 @@ export function createCliAdapter(
     let released = false;
     // Usage goes out as it arrives, so a caller that cancels still has what was reported by then.
     let lastUsage: TokenUsage | null = null;
+    const earlier = session?.id ? sessionUsage.get(session.id) : undefined;
     const usageEvent = (usage: TokenUsage | null) => {
       if (!usage || usage === lastUsage) return [];
       lastUsage = usage;
-      return [{ type: "usage" as const, ...usage }];
+      const own = !session?.id ? usage : earlier ? usageSince(usage, earlier) : null;
+      return own ? [{ type: "usage" as const, ...own }] : [];
     };
     try {
       if (sessionId) yield { type: "session", id: sessionId };
@@ -471,7 +489,9 @@ export function createCliAdapter(
       const code = await closed;
       const outcome = stream?.finish();
       // Copilot's file has every model's tokens and its credits; its stream has neither.
-      yield* usageEvent((usageFile && readUsageFile(usageFile)) || (outcome?.usage ?? null));
+      const total = (usageFile && readUsageFile(usageFile)) || (outcome?.usage ?? null);
+      yield* usageEvent(total);
+      if (total && reported) rememberUsage(reported, total);
 
       if (input.signal.aborted) throw new BackendError("cancelled", "Request cancelled");
       if (timedOut) throw new BackendError("timeout", `${command} timed out`);

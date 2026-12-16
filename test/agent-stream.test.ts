@@ -9,6 +9,7 @@ import {
   describeTool,
   parseCopilotUsage,
   unwrapShell,
+  usageSince,
 } from "../src/adapters/agent-stream.ts";
 import type { StreamEvent } from "../src/adapters/agent-stream.ts";
 import { buildInvocation, createCliAdapter } from "../src/adapters/cli.ts";
@@ -424,11 +425,11 @@ test("chats in JSON give the same usage: Claude Code's single result and Codex's
   });
 });
 
-test("Codex's turns add up, and a failed Claude Code run still reports what it used", () => {
+test("Codex's last turn has the session's total, and a failed Claude Code run reports usage", () => {
   const codex = new AgentStream("codex", FOLDER);
   const turn = (input: number, output: number) =>
     `${JSON.stringify({ type: "turn.completed", usage: { input_tokens: input, output_tokens: output } })}\n`;
-  codex.push(turn(100, 10) + turn(50, 5));
+  codex.push(turn(100, 10) + turn(150, 15));
   assert.deepEqual(codex.finish().usage, { inputTokens: 150, outputTokens: 15 });
 
   const claude = new AgentStream("claude-cli", FOLDER);
@@ -601,4 +602,25 @@ test("a CLI that reports no usage yields none, so the caller can mark it estimat
     "claude-cli",
   );
   assert.equal(usageOf(claude), undefined);
+});
+
+test("a session's usage since an earlier total of it", () => {
+  const earlier = { inputTokens: 100, outputTokens: 10, cachedInputTokens: 60, costUsd: 0.25 };
+  const total = {
+    inputTokens: 180,
+    outputTokens: 14,
+    cachedInputTokens: 140,
+    costUsd: 0.3,
+    reasoningTokens: 3,
+  };
+  const since = usageSince(total, earlier);
+  assert.equal(since?.inputTokens, 80);
+  assert.equal(since?.outputTokens, 4);
+  assert.equal(since?.cachedInputTokens, 80);
+  assert.ok(Math.abs((since?.costUsd ?? 0) - 0.05) < 1e-9);
+  // The earlier total had no reasoning count, so this run's share of it is unknown.
+  assert.equal(since?.reasoningTokens, undefined);
+  // Totals that went down aren't the same session's, so nothing is reported.
+  assert.equal(usageSince(earlier, total), null);
+  assert.equal(usageSince({ ...total, costUsd: 0.1 }, earlier), null);
 });

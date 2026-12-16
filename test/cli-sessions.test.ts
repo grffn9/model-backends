@@ -338,3 +338,58 @@ test("forgetting a session that's already gone, or a CLI that fails, is not an e
     env: {},
   });
 });
+
+/** A Claude Code agent run whose result reports a session's usage so far. */
+const claudeResult = (input: number, output: number, cost: number) =>
+  `${JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: "Done.",
+    total_cost_usd: cost,
+    modelUsage: { "claude-x": { inputTokens: input, outputTokens: output } },
+  })}\n`;
+
+const usageOf = (events: OutputEvent[]) =>
+  events.flatMap((event) =>
+    event.type === "usage" ? [{ input: event.inputTokens, output: event.outputTokens }] : [],
+  );
+
+test("a session carried on reports what each run added, not the session's running total", async () => {
+  const folder = tempFolder();
+  const first = recordingCli(claudeResult(100, 10, 0.5));
+  const started = await drain(createCliAdapter(first.spawnFn), "claude-cli", {
+    folder,
+    session: {},
+  });
+  const [id] = sessionsOf(started);
+  assert.match(id ?? "", UUID);
+  assert.deepEqual(usageOf(started), [{ input: 100, output: 10 }]);
+
+  // Claude Code, Codex and Copilot report the whole session's usage when they carry it on.
+  const second = recordingCli(claudeResult(250, 14, 0.75));
+  const resumed = await drain(createCliAdapter(second.spawnFn), "claude-cli", {
+    folder,
+    session: { id },
+  });
+  assert.deepEqual(usageOf(resumed), [{ input: 150, output: 4 }]);
+  const cost = resumed.find((event) => event.type === "usage");
+  assert.equal(cost?.type === "usage" && cost.costUsd, 0.25);
+});
+
+test("a session carried on with no earlier total known reports no usage", async () => {
+  const folder = tempFolder();
+  const { spawnFn } = recordingCli(claudeResult(250, 14, 0.75));
+  const events = await drain(createCliAdapter(spawnFn), "claude-cli", {
+    folder,
+    session: { id: "d7c0e0aa-0000-4000-8000-000000000001" },
+  });
+  assert.deepEqual(usageOf(events), []);
+  // Its total is kept, so the run after it can report its own share.
+  const next = recordingCli(claudeResult(300, 20, 1));
+  const after = await drain(createCliAdapter(next.spawnFn), "claude-cli", {
+    folder,
+    session: { id: "d7c0e0aa-0000-4000-8000-000000000001" },
+  });
+  assert.deepEqual(usageOf(after), [{ input: 50, output: 6 }]);
+});

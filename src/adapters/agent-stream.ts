@@ -16,8 +16,8 @@ type Parsed =
   | { type: "session"; id: string }
   /** fatal: the CLI says the run failed. Other errors may be retries it recovers from. */
   | { type: "error"; message: string; fatal: boolean }
-  /** The run's usage so far, or with `add`, one more turn's to add to it. */
-  | { type: "usage"; usage: TokenUsage; add?: boolean };
+  /** The usage so far: the run's, or for a session carried on, the whole session's. */
+  | { type: "usage"; usage: TokenUsage };
 
 type LineParser = (event: Record<string, unknown>) => Parsed[];
 
@@ -69,13 +69,24 @@ function usageOf(
   return usage;
 }
 
-/** Two runs' usage together. A detail either one gave is kept. */
-function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+/**
+ * What a session used since an earlier total of it. A CLI carrying on a session reports the whole
+ * session's usage, earlier runs included. A detail the earlier total lacked is left out, since its
+ * share of the session is unknown, and a count that went down gives null: the totals don't match.
+ */
+export function usageSince(total: TokenUsage, earlier: TokenUsage): TokenUsage | null {
+  const inputTokens = total.inputTokens - earlier.inputTokens;
+  const outputTokens = total.outputTokens - earlier.outputTokens;
+  if (inputTokens < 0 || outputTokens < 0) return null;
   const details: Partial<Record<Detail, number>> = {};
   for (const key of DETAILS) {
-    if (a[key] !== undefined || b[key] !== undefined) details[key] = (a[key] ?? 0) + (b[key] ?? 0);
+    const now = total[key];
+    const before = earlier[key];
+    if (now === undefined || before === undefined) continue;
+    if (now < before) return null;
+    details[key] = now - before;
   }
-  return usageOf(a.inputTokens + b.inputTokens, a.outputTokens + b.outputTokens, details);
+  return usageOf(inputTokens, outputTokens, details);
 }
 
 /** Sums a field over records, or undefined when none has it. */
@@ -410,9 +421,9 @@ function codexParser(folder?: string): LineParser {
           return [];
       }
     }
-    // Each turn reports its own usage; `codex exec resume` can run more than one.
+    // Each turn reports the session's usage so far, earlier turns and runs included.
     if (event.type === "turn.completed" && isObject(event.usage)) {
-      return [{ type: "usage", usage: codexUsage(event.usage), add: true }];
+      return [{ type: "usage", usage: codexUsage(event.usage) }];
     }
     if (event.type === "turn.failed") {
       const error = isObject(event.error) ? str(event.error.message) : "";
@@ -519,8 +530,7 @@ export class AgentStream {
           if (parsed.fatal) this.fatal = true;
           break;
         case "usage":
-          this.reported =
-            parsed.add && this.reported ? addUsage(this.reported, parsed.usage) : parsed.usage;
+          this.reported = parsed.usage;
           break;
       }
     }
