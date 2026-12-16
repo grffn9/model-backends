@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { spawn as nodeSpawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
@@ -29,6 +29,8 @@ const CLAUDE_AGENT_ENV = {
   BASH_DEFAULT_TIMEOUT_MS: CLAUDE_COMMAND_TIMEOUT_MS,
   BASH_MAX_TIMEOUT_MS: CLAUDE_COMMAND_TIMEOUT_MS,
 };
+/** Flag settings outrank the user's own, so an unattended run gets the default style. */
+const CLAUDE_DEFAULT_STYLE = JSON.stringify({ outputStyle: "default" });
 /** Held back so a short "limit reached" reply on exit 0 is not shown as an answer. */
 const HOLD_BACK_CHARS = 400;
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
@@ -130,15 +132,23 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * one is there to approve them; it uses the CLI's own setup, as running it there by hand would.
  * Agents print JSON lines, so each step can be shown as it happens (see agent-stream.ts);
  * `json` says the CLI will print them. `env` is added to the CLI's environment.
+ *
+ * `unattended` is for an agent run no one reads, such as an automated build. Claude Code then
+ * uses its default output style rather than one the user wrote for chat, loads MCP servers only
+ * from `mcpConfig` (the folder's own .mcp.json, or none), and moves the per-folder parts of its
+ * system prompt into the first message, so runs in different folders share a prompt cache.
+ * Hooks, settings and CLAUDE.md still load. Other CLIs and chats ignore it.
  */
 export function buildInvocation(
   backend: Backend,
   prompt: string,
   requestedEffort?: Effort,
   agent = false,
+  unattended?: { mcpConfig?: string },
 ): { args: string[]; stdin?: string; json: boolean; env?: Record<string, string> } {
   const { model, effort } = applyEffort(backend, requestedEffort);
   const effortArgs = (flag: string) => (effort ? [flag, effort] : []);
+  const lean = agent && unattended ? unattended : null;
   switch (backend.adapter) {
     case "copilot":
       return {
@@ -172,6 +182,15 @@ export function buildInvocation(
                 "--strict-mcp-config",
                 "--disable-slash-commands",
               ]),
+          ...(lean
+            ? [
+                "--exclude-dynamic-system-prompt-sections",
+                "--settings",
+                CLAUDE_DEFAULT_STYLE,
+                "--strict-mcp-config",
+                ...(lean.mcpConfig ? ["--mcp-config", lean.mcpConfig] : []),
+              ]
+            : []),
           // Keeps these runs out of the user's own Claude Code session list.
           "--no-session-persistence",
         ],
@@ -298,11 +317,13 @@ export function createCliAdapter(
       throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
     }
     const agent = Boolean(input.folder);
+    const mcpConfig = input.folder ? path.join(input.folder, ".mcp.json") : "";
     const { args, stdin, json, env } = buildInvocation(
       backend,
       flatten(input.messages, input.instructions),
       input.effort,
       agent,
+      input.unattended ? { mcpConfig: existsSync(mcpConfig) ? mcpConfig : undefined } : undefined,
     );
     const command = backend.command ?? backend.adapter;
     const child = spawn(command, args, {
