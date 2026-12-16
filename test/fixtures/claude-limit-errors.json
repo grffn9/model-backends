@@ -1,0 +1,16 @@
+{
+  "source": "Claude Code 2.1.350, strings in its bundled program",
+  "modelScoped": [
+    { "family": "Fable", "text": "You've reached your Fable limit for this week. Switch models?" },
+    { "family": "Fable", "text": "Fable limit reached" },
+    { "family": "Opus", "text": "You've hit your Opus limit" },
+    { "family": "Sonnet", "text": "You've hit your Sonnet limit" }
+  ],
+  "accountWide": [
+    "You've hit your limit",
+    "You've hit your usage limit",
+    "You've hit your session limit",
+    "You've hit your monthly spend limit",
+    "Usage limit reached"
+  ]
+}

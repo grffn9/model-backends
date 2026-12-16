@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
@@ -381,6 +381,30 @@ test("an unknown Codex reset form is left to the default cooldown", () => {
     classifyFailure("You’ve hit your usage limit. Try again later.", "codex", 1, now).retryAfterMs,
     undefined,
   );
+});
+
+test("every Claude Code limit message is a rate limit", () => {
+  const fixture = JSON.parse(
+    readFileSync(new URL("fixtures/claude-limit-errors.json", import.meta.url), "utf8"),
+  ) as { modelScoped: { text: string }[]; accountWide: string[] };
+  const messages = [...fixture.modelScoped.map((entry) => entry.text), ...fixture.accountWide];
+  assert.ok(messages.length > 0);
+  for (const message of messages) {
+    assert.equal(classifyFailure(message, "claude", 1).kind, "rate_limit", message);
+  }
+});
+
+test("a Claude Code monthly spend limit pauses until the next month", () => {
+  const now = Date.UTC(2026, 11, 16, 22);
+  const error = classifyFailure("You've hit your monthly spend limit", "claude", 1, now);
+  assert.equal(error.kind, "rate_limit");
+  assert.equal(now + (error.retryAfterMs ?? 0), Date.UTC(2027, 0, 1));
+});
+
+test("a session limit with no reset time leaves the wait to the caller", () => {
+  const error = classifyFailure("You've hit your session limit", "claude", 1);
+  assert.equal(error.kind, "rate_limit");
+  assert.equal(error.retryAfterMs, undefined);
 });
 
 test("a monthly quota error pauses until the next month", () => {
