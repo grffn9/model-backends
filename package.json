@@ -2,6 +2,11 @@
   "name": "model-backends",
   "version": "0.6.4",
   "description": "Connect AI token sources (subscription CLIs, API keys, OpenAI-compatible hosts) behind one streaming adapter, with live usage, caps and limit fallback.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/grffn9/model-backends.git"
+  },
   "type": "module",
   "engines": {
     "node": ">=24"
