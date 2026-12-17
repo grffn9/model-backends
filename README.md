@@ -13,6 +13,12 @@ Extracted from [model-switchboard](https://github.com/grffn9/model-switchboard).
 npm install github:grffn9/model-backends#v0.6.0
 ```
 
+### Stay up to date
+
+Pin a release tag, as above. To hear about the next one, install the [Renovate](https://github.com/apps/renovate) GitHub app on your app's repository and copy [agent-app-template's `renovate.json`](https://github.com/grffn9/agent-app-template/blob/main/renovate.json). Each new `vX.Y.Z` tag here then opens a PR in your app that moves the pin, CI runs your checks on it, and you merge when they pass. That config tracks only model-backends and leaves your other dependencies alone. npm 12 refuses git dependencies by default, so Renovate needs `allow-git` to update your lockfile. The template passes it in `renovate.json`, and an app with `allow-git=root` in its own `.npmrc` needs nothing more.
+
+A pin to a commit (`#<sha>`) instead of a tag makes Renovate follow `main` and open a PR each time it moves, which is for an app that needs a fix before it's released. An app that reads a model-backends checkout from disk, such as outfit-agent's `../model-backends`, has no pin to bump and gets changes when that checkout is pulled.
+
 Installing from git runs `prepare`, which builds `dist/`. Node 24 or later is required.
 
 ## Use
@@ -134,7 +140,7 @@ Claude Code itself can run through OpenRouter's Anthropic-compatible endpoint, w
 
 ## How it was built
 
-This package was extracted from [model-switchboard](https://github.com/grffn9/model-switchboard) so that several apps could share one connection layer: [agent-app-template](https://github.com/grffn9/agent-app-template), [fitness-diet-coach](https://github.com/grffn9/fitness-diet-coach) and [outfit-agent](https://github.com/grffn9/outfit-agent) all build on it. Its pull requests were written by Claude Code working from GitHub issues, under the rules in [AGENTS.md](AGENTS.md), with CI checking each one.
+This package was extracted from [model-switchboard](https://github.com/grffn9/model-switchboard) so that several apps could share one connection layer: [agent-app-template](https://github.com/grffn9/agent-app-template), [fitness-diet-coach](https://github.com/grffn9/fitness-diet-coach), [outfit-agent](https://github.com/grffn9/outfit-agent) and model-switchboard itself all build on it. Its pull requests were written by Claude Code working from GitHub issues, under the rules in [AGENTS.md](AGENTS.md), with CI checking each one.
 
 ## Develop
 
@@ -147,6 +153,10 @@ npm run build
 ```
 
 Tests run `src/` directly. Consumers get `dist/`, because Node won't strip TypeScript types inside `node_modules`.
+
+### Release
+
+A change to the public API (`src/index.ts`) bumps `version` in `package.json` and gets a `vX.Y.Z` tag, since apps pin a tag. Every app that tracks releases with Renovate gets a PR for the new tag, so tag only a commit on `main` whose CI passed, and update the install line above in the same change. While the version is 0.x, a minor bump (0.6 → 0.7) is the one that may break apps; a patch bump shouldn't.
 
 ## License
 
