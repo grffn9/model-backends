@@ -1,5 +1,8 @@
 # model-backends
 
+[![CI](https://github.com/grffn9/model-backends/actions/workflows/ci.yml/badge.svg)](https://github.com/grffn9/model-backends/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 One streaming interface over every AI token source you have: subscription CLIs (GitHub Copilot, Claude Code, Codex, Antigravity), API keys (Claude, Gemini) and any OpenAI-compatible host (DeepSeek, OpenRouter, Groq, xAI, Mistral and others). It also reads each subscription's real usage, enforces the caps you set, and falls back to the next backend when one hits a limit.
 
 Extracted from [model-switchboard](https://github.com/grffn9/model-switchboard). Start a new app from [agent-app-template](https://github.com/grffn9/agent-app-template), which already uses it.
@@ -7,7 +10,7 @@ Extracted from [model-switchboard](https://github.com/grffn9/model-switchboard).
 ## Install
 
 ```bash
-npm install github:grffn9/model-backends#v0.2.0
+npm install github:grffn9/model-backends#v0.6.0
 ```
 
 Installing from git runs `prepare`, which builds `dist/`. Node 24 or later is required.
@@ -129,6 +132,10 @@ OpenRouter backends use the openai adapter (see [`examples/connections.yaml`](ex
 
 Claude Code itself can run through OpenRouter's Anthropic-compatible endpoint, with `ANTHROPIC_BASE_URL=https://openrouter.ai/api`, the key as `ANTHROPIC_AUTH_TOKEN`, and `ANTHROPIC_API_KEY=""`. A `claude-cli` backend with `baseUrl: https://openrouter.ai/api` and `apiKeyEnv: OPENROUTER_API_KEY` gets exactly those (`openRouterClaudeEnv`), with OpenRouter model names such as `anthropic/claude-sonnet-5.5`.
 
+## How it was built
+
+This package was extracted from [model-switchboard](https://github.com/grffn9/model-switchboard) so that several apps could share one connection layer: [agent-app-template](https://github.com/grffn9/agent-app-template), [fitness-diet-coach](https://github.com/grffn9/fitness-diet-coach) and [outfit-agent](https://github.com/grffn9/outfit-agent) all build on it. Its pull requests were written by Claude Code working from GitHub issues, under the rules in [AGENTS.md](AGENTS.md), with CI checking each one.
+
 ## Develop
 
 ```bash
@@ -140,3 +147,7 @@ npm run build
 ```
 
 Tests run `src/` directly. Consumers get `dist/`, because Node won't strip TypeScript types inside `node_modules`.
+
+## License
+
+[MIT](LICENSE)
