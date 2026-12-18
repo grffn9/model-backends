@@ -3,6 +3,8 @@ export { applyEffort, nearestEffort, EFFORT_SLOT } from "./effort.ts";
 export { ConfigError, loadConnections, parseConnections } from "./config.ts";
 export type { ParseOptions, ParsedConnections } from "./config.ts";
 export { checkBackend, findCommand, lookupOnce } from "./availability.ts";
+export { isLocalBackend, LocalServers } from "./local-servers.ts";
+export type { LocalServersOptions } from "./local-servers.ts";
 export { antConfigDir, claudeCredential } from "./claude-auth.ts";
 export type { ClaudeCredential } from "./claude-auth.ts";
 export { withoutSecrets } from "./secret-env.ts";

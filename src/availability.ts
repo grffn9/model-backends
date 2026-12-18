@@ -47,10 +47,15 @@ export function lookupOnce(hasCommand: (command: string) => boolean): (command: 
   };
 }
 
+/**
+ * Whether a backend is set up, or why not. Pass LocalServers' `reason` as serverReason to also
+ * hold back a local backend whose server isn't running; without it, only its setup is checked.
+ */
 export function checkBackend(
   backend: Backend,
   env: Env = process.env,
   hasCommand: (command: string) => boolean = (command) => findCommand(command, env) !== null,
+  serverReason?: (backend: Backend) => string | null,
 ): { available: boolean; reason?: string } {
   const bound = backend.apiKey?.trim() ? backend.apiKeyEnv : undefined;
   const missing = backend.requiresEnv.filter((name) => !env[name] && name !== bound);
@@ -63,5 +68,7 @@ export function checkBackend(
   if (backend.command && !hasCommand(backend.command)) {
     return { available: false, reason: `${backend.command} CLI not found` };
   }
+  const down = serverReason?.(backend);
+  if (down) return { available: false, reason: down };
   return { available: true };
 }

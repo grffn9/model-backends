@@ -104,6 +104,8 @@ export interface ProviderDeps {
   env: Env;
   source: (name: string) => ProviderKey["source"];
   hasCommand: (command: string) => boolean;
+  /** LocalServers' `reason`, to show a local server that isn't running as not linked. */
+  serverReason?: (backend: Backend) => string | null;
   platform: NodeJS.Platform;
 }
 
@@ -137,7 +139,7 @@ function folderSignIn(name: string, value: string, platform: NodeJS.Platform): s
 
 /**
  * Describes every account in the config as a provider to link: by API key, by a sign-in folder,
- * or by a CLI's own sign-in. Linked means at least one of its models is set up.
+ * or by a CLI's own sign-in. A local server has none of these: it only has to run. Linked means at least one of its models is set up.
  */
 export function describeProviders(config: Connections, deps: ProviderDeps): Provider[] {
   // Finding a CLI searches PATH, so each command is looked up once, not once per model.
@@ -145,7 +147,9 @@ export function describeProviders(config: Connections, deps: ProviderDeps): Prov
   return [...config.accounts.values()].map((account) => {
     const backends = config.backends.filter((backend) => backend.account === account.id);
     const models = backends;
-    const checks = models.map((backend) => checkBackend(backend, deps.env, hasCommand));
+    const checks = models.map((backend) =>
+      checkBackend(backend, deps.env, hasCommand, deps.serverReason),
+    );
     const ready = checks.filter((check) => check.available).length;
     const keyNames = unique(backends.flatMap((backend) => backend.apiKeyEnv ?? []));
     const folderNames = unique(backends.flatMap((backend) => backend.requiresEnv)).filter(

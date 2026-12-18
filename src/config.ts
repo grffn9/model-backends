@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
 import { EFFORT_SLOT } from "./effort.ts";
+import { isLocalBackend } from "./local-servers.ts";
 import { BUILTIN_ADAPTERS, EFFORTS } from "./types.ts";
 import type {
   Account,
@@ -180,10 +181,14 @@ function parseBackend(
     throw new ConfigError(`${where}.adapter must be one of ${adapters.join(", ")}`);
   }
   const apiKeyEnv = raw.apiKeyEnv === undefined ? undefined : text(raw.apiKeyEnv, where);
-  if ((httpAdapters.has(adapter) || adapter === "gemini") && !apiKeyEnv) {
+  const baseUrl = raw.baseUrl === undefined ? undefined : String(raw.baseUrl).replace(/\/+$/, "");
+  // A server on this computer, such as Ollama, has no key.
+  const needsKey =
+    (httpAdapters.has(adapter) || adapter === "gemini") && !isLocalBackend({ adapter, baseUrl });
+  if (needsKey && !apiKeyEnv) {
     throw new ConfigError(`${where} needs apiKeyEnv`);
   }
-  if (httpAdapters.has(adapter) && !raw.baseUrl) throw new ConfigError(`${where} needs baseUrl`);
+  if (httpAdapters.has(adapter) && !baseUrl) throw new ConfigError(`${where} needs baseUrl`);
   if (raw.extraBody !== undefined && !httpAdapters.has(adapter)) {
     throw new ConfigError(`${where}.extraBody only works with HTTP adapters such as openai`);
   }
@@ -216,7 +221,7 @@ function parseBackend(
       ),
     ),
     ...(command ? { command } : {}),
-    ...(raw.baseUrl === undefined ? {} : { baseUrl: String(raw.baseUrl).replace(/\/+$/, "") }),
+    ...(baseUrl === undefined ? {} : { baseUrl }),
     ...(apiKeyEnv ? { apiKeyEnv } : {}),
     ...(raw.extraBody === undefined
       ? {}

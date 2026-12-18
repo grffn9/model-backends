@@ -1,4 +1,5 @@
 import { applyEffort } from "../effort.ts";
+import { isLocalBackend } from "../local-servers.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, GenerateInput } from "../types.ts";
 import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
@@ -28,16 +29,25 @@ function buildMessages({ messages, attachments, instructions }: GenerateInput): 
   return system ? [{ role: "system", content: system }, ...turns] : turns;
 }
 
-/** Works with any OpenAI-compatible host: DeepSeek, OpenRouter, Groq, Together and others. */
+/** Works with any OpenAI-compatible host: DeepSeek, OpenRouter, Groq, Together and others, or a local server. */
 export const openaiAdapter: Adapter = async function* (backend, input) {
   const apiKey = backend.apiKey ?? (backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined);
-  if (!apiKey) throw new BackendError("auth", `${backend.apiKeyEnv} is not set`);
+  const local = isLocalBackend(backend);
+  // Only a server on this computer may have no key, and only when the config names none.
+  if (!apiKey && (backend.apiKeyEnv || !local)) {
+    throw new BackendError("auth", `${backend.apiKeyEnv ?? "An API key"} is not set`);
+  }
   const { model, effort } = applyEffort(backend, input.effort);
 
   try {
     const response = await fetch(`${backend.baseUrl}/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+      headers: {
+        "content-type": "application/json",
+        ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+      },
+      // A prompt for a local server stays on this computer, so a redirect is a failure.
+      ...(local ? { redirect: "error" as const } : {}),
       body: JSON.stringify({
         // Extras go first so they can add fields but never replace the ones below.
         ...backend.extraBody,
