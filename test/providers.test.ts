@@ -165,3 +165,19 @@ test("each account says how a person connects it", () => {
   assert.deepEqual(byAccount.get("codex")?.connect, [], "Codex plans connect only on this machine");
   assert.deepEqual(byAccount.get("antigravity")?.connect, []);
 });
+
+test("a local server's account is linked only while the server answers, with no key to set", () => {
+  const config = parseConnections(
+    `accounts: { local: { label: Ollama, kind: free } }
+backends: [{ id: l, account: local, adapter: openai, model: m, baseUrl: "http://localhost:11434/v1" }]`,
+    {},
+  );
+  const down = "Ollama isn't running on port 11434";
+  const [off] = describeProviders(config, deps({}, { serverReason: () => down }));
+  assert.equal(off?.linked, false);
+  assert.equal(off?.reason, down);
+  assert.deepEqual([off?.keys, off?.folders, off?.cli], [[], [], null]);
+  const [on] = describeProviders(config, deps({}, { serverReason: () => null }));
+  assert.equal(on?.linked, true);
+  assert.equal(on?.reason, null);
+});
