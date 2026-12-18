@@ -225,7 +225,8 @@ test("a key is found as it is, in a URL and in JSON, and nothing else changes", 
     "[key] and [key]",
   );
   // No key, or a stand-in for a server that needs none, leaves the text alone.
-  assert.equal(redactKeys("max tokens exceeded", [undefined, "", " ", "x"]), "max tokens exceeded");
+  const pull = "model not found, try `ollama pull`";
+  assert.equal(redactKeys(pull, [undefined, "", " ", "x", "ollama"]), pull);
 });
 
 test("a failure without a key in it is passed on as it is", () => {
@@ -239,11 +240,11 @@ test("a failure without a key in it is passed on as it is", () => {
 });
 
 test("a person's key is the one in use, not the host's", () => {
-  const backend = makeBackend({ id: "o", apiKeyEnv: "TEST_KEY", apiKey: "theirs" });
-  assert.deepEqual(keysInUse(backend, { TEST_KEY: "hosts" }).filter(Boolean), ["theirs"]);
+  const backend = makeBackend({ id: "o", apiKeyEnv: "TEST_KEY", apiKey: "their-key" });
+  assert.deepEqual(keysInUse(backend, { TEST_KEY: "host-key" }).filter(Boolean), ["their-key"]);
   assert.deepEqual(
-    keysInUse({ ...backend, apiKey: undefined }, { TEST_KEY: "hosts" }).filter(Boolean),
-    ["hosts"],
+    keysInUse({ ...backend, apiKey: undefined }, { TEST_KEY: "host-key" }).filter(Boolean),
+    ["host-key"],
   );
 });
 

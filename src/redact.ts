@@ -7,8 +7,8 @@ type Keys = readonly (string | undefined)[];
 
 /** What an error shows in place of a key. */
 const PLACEHOLDER = "[key]";
-/** Anything shorter is a stand-in for a server that needs no key, and would match ordinary words. */
-const SHORTEST_KEY = 4;
+/** Anything shorter is a stand-in for a server that needs no key, such as "ollama", and is a word. */
+const SHORTEST_KEY = 8;
 /** The variables that sign a CLI in, whose values it may print. */
 const SIGN_IN_ENVS = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", ...GITHUB_TOKEN_ENVS];
 
