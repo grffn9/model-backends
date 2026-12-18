@@ -10,7 +10,7 @@ Extracted from [model-switchboard](https://github.com/grffn9/model-switchboard).
 ## Install
 
 ```bash
-npm install github:grffn9/model-backends#v0.6.4
+npm install github:grffn9/model-backends#v0.6.5
 ```
 
 ### Stay up to date
@@ -79,6 +79,10 @@ for await (const event of runWithFallback({
 | `UsageLedger`                                        | SQLite (`node:sqlite`) record of calls, caps you set and cooldowns. It never stores prompt text.                                                                                                                                                                                                                                                                        |
 | `withoutSecrets`                                     | Strips API keys and OAuth client secrets from a child process environment, so a subscription CLI is never billed as API.                                                                                                                                                                                                                                                |
 | `BackendError`                                       | Every failure has a `kind`: `rate_limit`, `auth`, `unavailable`, `timeout`, `bad_request`, `refused` or `cancelled`.                                                                                                                                                                                                                                                    |
+
+## Attachments
+
+The Claude, Gemini and OpenAI-compatible adapters send attachments with the prompt. Of the CLIs, only Codex takes any: PNG, JPEG, GIF and WebP images, each written to the sandbox folder for `codex exec --image` and deleted when the run ends. A CLI given anything else fails as `unavailable` before it starts, so `runWithFallback` moves on to the next backend.
 
 ## Token usage
 
