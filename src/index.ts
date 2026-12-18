@@ -82,6 +82,7 @@ export {
   LiveUsage,
   LiveUsageError,
   RateLimitError,
+  antigravityReader,
   claudeReader,
   codexReader,
   copilotReader,
@@ -91,6 +92,7 @@ export {
   providerHeadroom,
 } from "./live-usage.ts";
 export type { LiveReader, LiveReading, LiveUsageOptions, ReaderDeps } from "./live-usage.ts";
+export type { RunCli } from "./run-cli.ts";
 export {
   ModelListError,
   ModelLists,

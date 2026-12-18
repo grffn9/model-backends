@@ -96,3 +96,18 @@ test("an openai backend may leave out apiKeyEnv only on a loopback address", () 
     /needs apiKeyEnv/,
   );
 });
+
+test("an account's live usage source is one the package can read", () => {
+  const read = (source: string) =>
+    parseConnections(
+      `accounts: { a: { liveUsage: { source: ${source} } } }\nbackends: [{ id: x, account: a, adapter: agy, model: m }]`,
+      {},
+    ).accounts.get("a")?.liveUsage;
+  for (const source of ["copilot", "claude", "codex", "antigravity"]) {
+    assert.deepEqual(read(source), { source });
+  }
+  assert.throws(
+    () => read("openai"),
+    /accounts\.a\.liveUsage\.source must be copilot, claude, codex or antigravity/,
+  );
+});

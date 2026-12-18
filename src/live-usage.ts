@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { runCli as runCliCommand } from "./run-cli.ts";
+import type { RunCli } from "./run-cli.ts";
 import { withoutSecrets } from "./secret-env.ts";
 import type { Account, LimitUsage, LimitWindow, LiveUsageSource } from "./types.ts";
 
@@ -233,6 +235,47 @@ export function parseCodexUsage(body: unknown): LimitUsage[] {
   return [...found, ...modelLimits];
 }
 
+const ANTIGRAVITY_WINDOWS: Record<string, LimitWindow> = { "5h": "5h", weekly: "week" };
+
+/** The model families a quota group names: "Claude and GPT models" is Claude and GPT. */
+const groupFamilies = (name: string) =>
+  name
+    .replace(/\bmodels?\b/gi, "")
+    .split(/,|&|\band\b/i)
+    .map((family) => family.trim())
+    .filter(Boolean);
+
+/**
+ * Reads what `agy usage --json` prints: the share left of each model group's 5-hour and weekly
+ * limits. Every group has its own quota, so each limit belongs to the model families its group
+ * names and none covers the whole account. A group naming two families, which share its quota,
+ * gives each of them the same limits. A limit that is turned off doesn't apply, and one given as
+ * a bare count has no total to take a share of, so both are left out.
+ */
+export function parseAntigravityUsage(body: unknown): LimitUsage[] {
+  const command = isRecord(body) ? body.command : undefined;
+  const data = isRecord(command) ? command.data : undefined;
+  const groups = isRecord(data) && Array.isArray(data.groups) ? data.groups : [];
+  const limits: LimitUsage[] = [];
+  for (const group of groups) {
+    if (!isRecord(group) || typeof group.name !== "string" || !Array.isArray(group.buckets)) {
+      continue;
+    }
+    for (const model of groupFamilies(group.name)) {
+      for (const bucket of group.buckets) {
+        if (!isRecord(bucket) || bucket.disabled === true) continue;
+        const window = ANTIGRAVITY_WINDOWS[String(bucket.window)];
+        const left = bucket.remaining_fraction;
+        if (!window || typeof left !== "number") continue;
+        const limit = percentLimit(window, (1 - left) * 100, bucket.reset_time);
+        if (limit) limits.push({ ...limit, model, modelFamily: true });
+      }
+    }
+  }
+  if (!limits.length) throw new LiveUsageError("agy's reply had no usage limits");
+  return limits;
+}
+
 /**
  * The lowest remaining share across an account's provider limits. Plan windows decide it: a
  * credit balance is paid overflow, so routing never spends it once a window runs out, and it
@@ -286,6 +329,8 @@ export interface ReaderDeps {
   env?: Env;
   /** Runs a command and resolves to its trimmed output, or null if it fails. */
   run?: (command: string, args: string[]) => Promise<string | null>;
+  /** Runs agy in the given environment and resolves to its output; rejects if it fails. */
+  runCli?: RunCli;
   /** Resolves to a file's text, or null if it cannot be read. */
   readText?: (file: string) => Promise<string | null>;
   platform?: NodeJS.Platform;
@@ -505,6 +550,41 @@ export function codexReader(deps: ReaderDeps = {}): LiveReader {
   };
 }
 
+/** agy's own words for a missing or lapsed sign-in. */
+const AGY_SIGNED_OUT =
+  /authentication (?:failed|required)|not (?:logged|signed) in|sign in|log ?in/i;
+
+/**
+ * Reads Antigravity's quota by running `agy usage`, the command agy has for it since 1.5.22.
+ * It starts no conversation and spends no quota. Google allows running the unmodified CLI but
+ * not using its sign-in anywhere else, so the sign-in itself is never read here.
+ */
+export function antigravityReader(deps: ReaderDeps = {}): LiveReader {
+  const env = deps.env ?? process.env;
+  const run = deps.runCli ?? runCliCommand;
+  return async (_account, signal) => {
+    let output: string;
+    try {
+      output = await run("agy", ["usage", "--json"], signal, {
+        NO_COLOR: "1",
+        ...withoutSecrets(env),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "agy usage failed";
+      throw new LiveUsageError(
+        AGY_SIGNED_OUT.test(message) ? "No Antigravity sign-in. Run agy once to sign in" : message,
+      );
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(output);
+    } catch {
+      throw new LiveUsageError("agy usage printed no JSON. It needs agy 1.5.22 or later");
+    }
+    return parseAntigravityUsage(body);
+  };
+}
+
 export interface LiveReading {
   /** The provider's limits, or null when there is no recent good reading. */
   limits: LimitUsage[] | null;
@@ -516,9 +596,16 @@ export interface LiveReading {
 
 /**
  * Claude's usage endpoint turns reads away (HTTP 429) when asked about once a minute, and
- * Claude Code itself reads the same sign-in's usage, so Claude is asked less often.
+ * Claude Code itself reads the same sign-in's usage, so Claude is asked less often. So is
+ * Antigravity, since each read starts agy.
  */
-const SOURCE_TTL_MS: Partial<Record<LiveUsageSource, number>> = { claude: 5 * 60_000 };
+const SOURCE_TTL_MS: Partial<Record<LiveUsageSource, number>> = {
+  claude: 5 * 60_000,
+  antigravity: 5 * 60_000,
+};
+
+/** agy takes a few seconds to start, or over a minute on a busy machine. */
+const SOURCE_TIMEOUT_MS: Partial<Record<LiveUsageSource, number>> = { antigravity: 3 * 60_000 };
 
 export interface LiveUsageOptions {
   /** How long a reading is reused before the provider is asked again. */
@@ -531,6 +618,12 @@ export interface LiveUsageOptions {
   maxAgeMs?: number;
   /** How long one read may take. */
   timeoutMs?: number;
+  /**
+   * How long a read may take per source, overriding timeoutMs, for sources too slow to wait for.
+   * An unforced refresh starts their reads without waiting, so the numbers show up once they
+   * arrive. Defaults to a longer time for Antigravity.
+   */
+  sourceTimeoutMs?: Partial<Record<LiveUsageSource, number>>;
   now?: () => number;
 }
 
@@ -542,7 +635,12 @@ interface Entry extends LiveReading {
 }
 
 export function defaultReaders(): Record<LiveUsageSource, LiveReader> {
-  return { copilot: copilotReader(), claude: claudeReader(), codex: codexReader() };
+  return {
+    copilot: copilotReader(),
+    claude: claudeReader(),
+    codex: codexReader(),
+    antigravity: antigravityReader(),
+  };
 }
 
 function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
@@ -567,6 +665,7 @@ export class LiveUsage {
   private readonly maxBackoffMs: number;
   private readonly maxAgeMs: number;
   private readonly timeoutMs: number;
+  private readonly sourceTimeoutMs: Partial<Record<LiveUsageSource, number>>;
   private readonly now: () => number;
 
   constructor(
@@ -579,6 +678,7 @@ export class LiveUsage {
     this.maxBackoffMs = options.maxBackoffMs ?? 30 * 60_000;
     this.maxAgeMs = options.maxAgeMs ?? 15 * 60_000;
     this.timeoutMs = options.timeoutMs ?? 10_000;
+    this.sourceTimeoutMs = options.sourceTimeoutMs ?? SOURCE_TIMEOUT_MS;
     this.now = options.now ?? Date.now;
   }
 
@@ -586,10 +686,17 @@ export class LiveUsage {
    * Reads every stale account, or every account with force, such as right after the user
    * switches a billing source. Failures are kept per account, never thrown. An account whose
    * provider is rate-limiting reads waits out the limit even when forced, since asking again
-   * early only extends it.
+   * early only extends it. Only a forced refresh waits for a source in sourceTimeoutMs.
    */
   async refresh(accounts: Account[], force = false): Promise<void> {
-    await Promise.all(accounts.map((account) => this.refreshOne(account, force)));
+    await Promise.all(
+      accounts.map((account) => {
+        const reading = this.refreshOne(account, force);
+        const source = account.liveUsage?.source;
+        const slow = source !== undefined && this.sourceTimeoutMs[source] !== undefined;
+        return slow && !force ? undefined : reading;
+      }),
+    );
   }
 
   private refreshOne(account: Account, force: boolean): Promise<void> {
@@ -613,7 +720,8 @@ export class LiveUsage {
 
     entry.attemptedAt = now;
     this.entries.set(account.id, entry);
-    entry.pending = withTimeout((signal) => reader(account, signal), this.timeoutMs)
+    const timeoutMs = this.sourceTimeoutMs[source as LiveUsageSource] ?? this.timeoutMs;
+    entry.pending = withTimeout((signal) => reader(account, signal), timeoutMs)
       .then(
         (limits) => {
           entry.limits = limits;
