@@ -554,6 +554,40 @@ function parseCodexSignIn(text: string | null): CodexSignIn {
 }
 
 /**
+ * Where Codex's config.toml says to keep the sign-in, from its top-level
+ * `cli_auth_credentials_store` key ("file", "keyring" or "auto"), or null if it isn't set.
+ */
+export function codexCredentialsStore(toml: string | null): string | null {
+  if (!toml) return null;
+  for (const line of toml.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    // Keys after the first [table] header belong to that table, not to Codex's top level.
+    if (trimmed.startsWith("[")) return null;
+    const match = /^cli_auth_credentials_store\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/.exec(
+      trimmed,
+    );
+    if (match) return (match[1] ?? match[2] ?? "").trim().toLowerCase() || null;
+  }
+  return null;
+}
+
+/** What to say when CODEX_HOME has no auth.json, which depends on where Codex keeps the sign-in. */
+async function missingCodexSignIn(
+  folder: string,
+  read: (file: string) => Promise<string | null>,
+): Promise<string> {
+  const store = codexCredentialsStore(await read(path.join(folder, "config.toml")));
+  if (store === "keyring" || store === "auto") {
+    return (
+      `Codex keeps its sign-in in the system keyring (cli_auth_credentials_store = "${store}" ` +
+      `in ${path.join(folder, "config.toml")}), which isn't supported. Set it to "file", ` +
+      "then run codex login"
+    );
+  }
+  return `No Codex sign-in in ${folder}. Run codex login`;
+}
+
+/**
  * Reads Codex plan usage and credits, and the plan OpenAI names, with the ChatGPT sign-in in the
  * account's CODEX_HOME. Like the Claude reader, it never refreshes the sign-in: the Codex CLI
  * owns those tokens.
@@ -571,7 +605,7 @@ export function codexReader(deps: ReaderDeps = {}): Reader<ProviderUsage> {
         "Codex is signed in with an API key, which has no ChatGPT usage or credits. Run codex login",
       );
     }
-    if (!signIn) throw new LiveUsageError(`No Codex sign-in in ${folder}. Run codex login`);
+    if (!signIn) throw new LiveUsageError(await missingCodexSignIn(folder, read));
     const expiresAt = jwtExpiry(signIn.token);
     if (expiresAt !== null && expiresAt <= now()) throw new LiveUsageError(CODEX_EXPIRED);
     const headers: Record<string, string> = {
