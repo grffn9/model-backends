@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
+import { keysInUse, redactKeys } from "../redact.ts";
 import { withoutSecrets } from "../secret-env.ts";
 import { AgentStream, parseCopilotUsage, usageSince } from "./agent-stream.ts";
 import type { StreamEvent } from "./agent-stream.ts";
@@ -484,6 +485,9 @@ export function createCliAdapter(
       images,
     );
     const command = backend.command ?? backend.adapter;
+    const keys = keysInUse(backend);
+    const failed = (output: string, code: number | null) =>
+      classifyFailure(redactKeys(output, keys), command, code);
     const child = spawn(command, args, {
       cwd: input.folder || sandboxDir(),
       env: { ...childEnv(backend), ...env },
@@ -574,18 +578,18 @@ export function createCliAdapter(
         yield* events(outcome.steps);
         const { text } = outcome;
         if (code !== 0 || outcome.fatal || (!text.trim() && outcome.errors.length)) {
-          throw classifyFailure(`${outcome.errors.join("\n")}\n${stderr}\n${text}`, command, code);
+          throw failed(`${outcome.errors.join("\n")}\n${stderr}\n${text}`, code);
         }
         if (text.length <= HOLD_BACK_CHARS && RATE_LIMIT.test(text)) {
-          throw classifyFailure(text, command, code);
+          throw failed(text, code);
         }
         if (!text.trim()) throw new BackendError("unavailable", `${command} returned no output`);
         yield { type: "text", text };
         return;
       }
-      if (code !== 0) throw classifyFailure(`${stderr}\n${held}`, command, code);
+      if (code !== 0) throw failed(`${stderr}\n${held}`, code);
       if (!released) {
-        if (RATE_LIMIT.test(held)) throw classifyFailure(held, command, code);
+        if (RATE_LIMIT.test(held)) throw failed(held, code);
         if (!held.trim()) throw new BackendError("unavailable", `${command} returned no output`);
         yield { type: "text", text: held };
       }

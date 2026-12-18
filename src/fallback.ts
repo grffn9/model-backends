@@ -2,6 +2,7 @@ import { checkBackend, findCommand, lookupOnce } from "./availability.ts";
 import { nearestEffort } from "./effort.ts";
 import { modelHeadroom, providerHeadroom } from "./live-usage.ts";
 import type { LiveUsage } from "./live-usage.ts";
+import { keysInUse, redactError, redactKeys } from "./redact.ts";
 import { BackendError } from "./types.ts";
 import type {
   Account,
@@ -116,8 +117,11 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
     const check = checkBackend(backend, env, hasCommand);
     const reason = check.available ? skipReason(backend, options, now()) : check.reason;
     const adapter = options.adapters[backend.adapter];
+    // Built-in adapters leave their keys out already. An app's own may read them from either.
+    const keys = [...keysInUse(backend, env), ...keysInUse(backend)];
     if (reason || !adapter) {
-      const why = reason ?? `No adapter named ${backend.adapter}`;
+      // A pause an earlier version stored may still name the key.
+      const why = reason ? redactKeys(reason, keys) : `No adapter named ${backend.adapter}`;
       yield { type: "skip", backend: backend.id, label: backend.label, reason: why };
       input = forOtherBackends(input);
       continue;
@@ -140,10 +144,12 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
         yield event;
       }
     } catch (error) {
-      const failure =
+      const failure = redactError(
         error instanceof BackendError
           ? error
-          : new BackendError("unavailable", error instanceof Error ? error.message : "Failed");
+          : new BackendError("unavailable", error instanceof Error ? error.message : "Failed"),
+        keys,
+      );
       record(options, backend, sent ? "partial" : failure.kind, usage, now() - started);
       if (failure.kind === "rate_limit") pause(options, backend, failure, now());
       if (!FALLS_BACK.has(failure.kind)) throw failure;
