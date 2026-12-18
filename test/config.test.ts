@@ -74,3 +74,40 @@ test("mistakes are reported with where they are", () => {
     /needs requests, tokens or usd/,
   );
 });
+
+test("an openai backend may leave out apiKeyEnv only on a loopback address", () => {
+  const source = (baseUrl: string, adapter = "openai") =>
+    `accounts: { a: { kind: free } }\nbackends: [{ id: x, account: a, adapter: ${adapter}, model: m, baseUrl: "${baseUrl}" }]`;
+  for (const url of [
+    "http://localhost:11434/v1",
+    "http://127.0.0.1:1234/v1",
+    "http://[::1]:1/v1",
+  ]) {
+    const backend = parseConnections(source(url), {}).backends[0];
+    assert.equal(backend?.baseUrl, url);
+    assert.equal(backend?.apiKeyEnv, undefined);
+    assert.deepEqual(backend?.requiresEnv, []);
+  }
+  for (const url of ["https://api.example.test", "http://192.168.1.20:11434/v1"]) {
+    assert.throws(() => parseConnections(source(url), {}), /needs apiKeyEnv/, url);
+  }
+  assert.throws(
+    () => parseConnections(source("http://localhost:11434/v1", "gemini"), {}),
+    /needs apiKeyEnv/,
+  );
+});
+
+test("an account's live usage source is one the package can read", () => {
+  const read = (source: string) =>
+    parseConnections(
+      `accounts: { a: { liveUsage: { source: ${source} } } }\nbackends: [{ id: x, account: a, adapter: agy, model: m }]`,
+      {},
+    ).accounts.get("a")?.liveUsage;
+  for (const source of ["copilot", "claude", "codex", "antigravity"]) {
+    assert.deepEqual(read(source), { source });
+  }
+  assert.throws(
+    () => read("openai"),
+    /accounts\.a\.liveUsage\.source must be copilot, claude, codex or antigravity/,
+  );
+});

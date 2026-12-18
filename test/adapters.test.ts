@@ -759,6 +759,23 @@ test("OpenAI-compatible adapter adds extraBody without overriding core fields", 
   assert.equal(body?.stream, true);
 });
 
+test("OpenAI-compatible adapter sends no key to a local server without one, and no redirect leaves it", async () => {
+  const sent: RequestInit[] = [];
+  globalThis.fetch = (async (_url: string, init: RequestInit) => {
+    sent.push(init);
+    return sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']);
+  }) as typeof fetch;
+  const local = makeBackend({ id: "l", baseUrl: "http://localhost:11434/v1" });
+  assert.equal(textOf(await drain(openaiAdapter, local)), "ok");
+  assert.equal(new Headers(sent[0]?.headers).has("authorization"), false);
+  assert.equal(sent[0]?.redirect, "error");
+
+  // A local server that does have a key still needs it, and a remote host always does.
+  await drainFailing(openaiAdapter, { ...local, apiKeyEnv: "TEST_KEY" }, "auth");
+  await drainFailing(openaiAdapter, { ...local, baseUrl: "https://example.test" }, "auth");
+  assert.equal(sent.length, 1);
+});
+
 test("OpenAI-compatible adapter maps an auth failure", async () => {
   process.env.TEST_KEY = "bad";
   globalThis.fetch = (async () =>

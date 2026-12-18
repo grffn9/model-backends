@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
 import { EFFORT_SLOT } from "./effort.ts";
-import { BUILTIN_ADAPTERS, EFFORTS } from "./types.ts";
+import { isLocalBackend } from "./local-servers.ts";
+import { BUILTIN_ADAPTERS, EFFORTS, LIVE_USAGE_SOURCES } from "./types.ts";
 import type {
   Account,
   AdapterName,
@@ -118,12 +119,13 @@ function parseLimit(value: unknown, where: string): LimitRule {
 function parseLiveUsage(value: unknown, where: string): LiveUsageConfig | undefined {
   if (value === undefined) return undefined;
   const raw = asRecord(value, where);
-  if (raw.source !== "copilot" && raw.source !== "claude" && raw.source !== "codex") {
-    throw new ConfigError(`${where}.source must be copilot, claude or codex`);
+  const source = LIVE_USAGE_SOURCES.find((name) => name === raw.source);
+  if (!source) {
+    throw new ConfigError(`${where}.source must be copilot, claude, codex or antigravity`);
   }
   // An empty folder, such as an unset ${VAR}, means the CLI's default sign-in.
   const configDir = raw.configDir === undefined ? "" : String(raw.configDir).trim();
-  return configDir ? { source: raw.source, configDir } : { source: raw.source };
+  return configDir ? { source, configDir } : { source };
 }
 
 function parseAccounts(value: unknown): Map<string, Account> {
@@ -180,10 +182,14 @@ function parseBackend(
     throw new ConfigError(`${where}.adapter must be one of ${adapters.join(", ")}`);
   }
   const apiKeyEnv = raw.apiKeyEnv === undefined ? undefined : text(raw.apiKeyEnv, where);
-  if ((httpAdapters.has(adapter) || adapter === "gemini") && !apiKeyEnv) {
+  const baseUrl = raw.baseUrl === undefined ? undefined : String(raw.baseUrl).replace(/\/+$/, "");
+  // A server on this computer, such as Ollama, has no key.
+  const needsKey =
+    (httpAdapters.has(adapter) || adapter === "gemini") && !isLocalBackend({ adapter, baseUrl });
+  if (needsKey && !apiKeyEnv) {
     throw new ConfigError(`${where} needs apiKeyEnv`);
   }
-  if (httpAdapters.has(adapter) && !raw.baseUrl) throw new ConfigError(`${where} needs baseUrl`);
+  if (httpAdapters.has(adapter) && !baseUrl) throw new ConfigError(`${where} needs baseUrl`);
   if (raw.extraBody !== undefined && !httpAdapters.has(adapter)) {
     throw new ConfigError(`${where}.extraBody only works with HTTP adapters such as openai`);
   }
@@ -216,7 +222,7 @@ function parseBackend(
       ),
     ),
     ...(command ? { command } : {}),
-    ...(raw.baseUrl === undefined ? {} : { baseUrl: String(raw.baseUrl).replace(/\/+$/, "") }),
+    ...(baseUrl === undefined ? {} : { baseUrl }),
     ...(apiKeyEnv ? { apiKeyEnv } : {}),
     ...(raw.extraBody === undefined
       ? {}

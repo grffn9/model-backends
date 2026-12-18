@@ -22,10 +22,12 @@ accounts:
     label: Codex
     kind: subscription
     liveUsage: { source: codex, configDir: "${CODEX_HOME}" }
-  # Antigravity keeps a quota per model, so a limit pauses only the model that hit it.
+  # Antigravity keeps a quota per model group, so a limit pauses only the model that hit it.
+  # Reading the quota needs agy 1.5.22 or later.
   antigravity:
     label: Gemini (Antigravity)
     kind: subscription
+    liveUsage: { source: antigravity }
     limitScope: model
   claude-api:
     label: Claude API

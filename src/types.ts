@@ -29,7 +29,9 @@ export interface LimitRule {
   usd?: number;
 }
 
-export type LiveUsageSource = "copilot" | "claude" | "codex";
+/** The providers whose usage the package can read, one reader each. */
+export const LIVE_USAGE_SOURCES = ["copilot", "claude", "codex", "antigravity"] as const;
+export type LiveUsageSource = (typeof LIVE_USAGE_SOURCES)[number];
 
 /** Where to read an account's real usage from its provider, instead of estimating it. */
 export interface LiveUsageConfig {
@@ -223,8 +225,9 @@ export interface LimitUsage {
    */
   model?: string;
   /**
-   * Set when model is a family name rather than an id, such as Claude's "Fable" weekly limit.
-   * It then covers every model whose id names that family, such as claude-fable-5-2.
+   * Set when model is a family name rather than an id, such as Claude's "Fable" weekly limit
+   * or the Gemini quota in Antigravity. It then covers every model whose id names that family,
+   * such as claude-fable-5-2.
    */
   modelFamily?: boolean;
 }
