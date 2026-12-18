@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  antigravityReader,
   claudeReader,
   codexReader,
   copilotReader,
   LiveUsage,
   LiveUsageError,
+  parseAntigravityUsage,
   parseClaudeUsage,
   parseCodexUsage,
   modelHeadroom,
@@ -879,4 +882,164 @@ test("accounts without live usage, or with no reader for it, are never read", as
     error: null,
     retryAt: null,
   });
+});
+
+/** What `agy usage --json` printed for agy 1.6.0, signed in with a Google AI plan. */
+const agyUsage = readFileSync(new URL("fixtures/agy-usage.json", import.meta.url), "utf8");
+
+/** An `agy usage --json` reply with the given quota groups. */
+const agyReply = (groups: unknown) => ({ command: { name: "usage", data: { groups } } });
+
+test("Antigravity usage maps to percent of each model group's 5-hour and weekly limits", () => {
+  const limits = parseAntigravityUsage(JSON.parse(agyUsage));
+  assert.deepEqual(
+    limits.map(({ window, metric, model, modelFamily, resetsAt }) => ({
+      window,
+      metric,
+      model,
+      modelFamily,
+      resetsAt,
+    })),
+    [
+      {
+        window: "week",
+        metric: "percent",
+        model: "Gemini",
+        modelFamily: true,
+        resetsAt: Date.parse("2026-12-22T14:44:56Z"),
+      },
+      {
+        window: "5h",
+        metric: "percent",
+        model: "Gemini",
+        modelFamily: true,
+        resetsAt: Date.parse("2026-12-18T17:54:23Z"),
+      },
+    ],
+  );
+  assert.equal(limits[0]?.used.toFixed(1), "98.6");
+  assert.equal(limits[0]?.remaining.toFixed(4), "0.0136");
+  assert.equal(limits[1]?.remaining, 1);
+});
+
+test("an Antigravity group that names several model families limits each of them", () => {
+  const limits = parseAntigravityUsage(
+    agyReply([
+      { name: "Gemini Models", buckets: [{ window: "weekly", remaining_fraction: 0.75 }] },
+      { name: "Claude and GPT models", buckets: [{ window: "weekly", remaining_fraction: 0 }] },
+    ]),
+  );
+  assert.equal(modelHeadroom(limits, "gemini-4-hydrogen-{effort}")?.remaining, 0.75);
+  assert.equal(modelHeadroom(limits, "claude-opus-4-6-thinking")?.remaining, 0);
+  assert.equal(modelHeadroom(limits, "gpt-oss-120b-medium")?.remaining, 0);
+  // Each group has its own quota, so no group's limit counts against the whole account.
+  assert.equal(providerHeadroom(limits), 1);
+});
+
+test("Antigravity limits that are disabled, unnamed or without a share left are left out", () => {
+  const good = { window: "5h", remaining_fraction: 0.5 };
+  const limits = parseAntigravityUsage(
+    agyReply([
+      {
+        name: "Gemini Models",
+        buckets: [
+          good,
+          { window: "weekly", remaining_fraction: 0.2, disabled: true },
+          { window: "weekly", remaining_amount: "12" },
+          { window: "fortnight", remaining_fraction: 0.1 },
+          { window: "weekly", remaining_fraction: null },
+        ],
+      },
+      { name: " ", buckets: [good] },
+      { buckets: [good] },
+      { name: "Claude models" },
+    ]),
+  );
+  assert.deepEqual(
+    limits.map((limit) => [limit.model, limit.window, limit.remaining]),
+    [["Gemini", "5h", 0.5]],
+  );
+});
+
+test("an Antigravity reply without usable limits is rejected", () => {
+  for (const body of [null, {}, { command: {} }, agyReply([]), agyReply("none")]) {
+    assert.throws(() => parseAntigravityUsage(body), /no usage limits/);
+  }
+});
+
+const antigravityAccount = makeAccount("agy", { liveUsage: { source: "antigravity" } });
+
+test("Antigravity usage is read with agy's own command, without keys in its environment", async () => {
+  const calls: { command: string; args: string[]; env: Record<string, string> }[] = [];
+  const read = antigravityReader({
+    env: { PATH: "/bin", GEMINI_API_KEY: "AIza-secret", GH_TOKEN: "gho_secret" },
+    runCli: async (command, args, _signal, env) => {
+      calls.push({ command, args, env });
+      return agyUsage;
+    },
+  });
+  const limits = await read(antigravityAccount, AbortSignal.timeout(1000));
+  assert.equal(limits.length, 2);
+  assert.deepEqual(calls, [
+    { command: "agy", args: ["usage", "--json"], env: { NO_COLOR: "1", PATH: "/bin" } },
+  ]);
+});
+
+test("an agy that is signed out, fails or prints no JSON is reported plainly", async () => {
+  const reading = (runCli: () => Promise<string>) =>
+    antigravityReader({ env: {}, runCli })(antigravityAccount, AbortSignal.timeout(1000));
+  const fails = (message: string) => () => Promise.reject(new Error(message));
+  await assert.rejects(
+    reading(fails("agy usage failed: authentication required")),
+    (error: Error) =>
+      error instanceof LiveUsageError &&
+      error.message === "No Antigravity sign-in. Run agy once to sign in",
+  );
+  await assert.rejects(
+    reading(fails("agy usage failed: exit code 1")),
+    (error: Error) =>
+      error instanceof LiveUsageError && error.message === "agy usage failed: exit code 1",
+  );
+  await assert.rejects(
+    reading(async () => "Gemini Models\t1%"),
+    /agy 1\.5\.22 or later/,
+  );
+});
+
+test("Antigravity usage is read in the background, so a slow agy never holds up a refresh", async () => {
+  const time = clock();
+  let answer: (limits: LimitUsage[]) => void = () => {};
+  let calls = 0;
+  const slow: LiveReader = () => {
+    calls += 1;
+    return new Promise((resolve) => (answer = resolve));
+  };
+  // Longer than timeoutMs allows other sources, since agy can take most of a minute to start.
+  const live = new LiveUsage({ antigravity: slow }, { timeoutMs: 1, now: time.now });
+  await live.refresh([antigravityAccount]);
+  assert.deepEqual(live.get("agy"), { limits: null, checkedAt: null, error: null, retryAt: null });
+
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const checked = live.refresh([antigravityAccount], true);
+  answer(credits(10));
+  await checked;
+  assert.equal(calls, 1);
+  assert.equal(live.get("agy").error, null);
+  assert.equal(live.get("agy").limits?.[0]?.used, 10);
+
+  // Each read starts a program, so it is read every 5 minutes.
+  time.advance(4 * 60_000);
+  await live.refresh([antigravityAccount]);
+  assert.equal(calls, 1);
+  time.advance(60_000);
+  await live.refresh([antigravityAccount]);
+  assert.equal(calls, 2);
+  assert.equal(live.get("agy").limits?.[0]?.used, 10);
+});
+
+test("a background read that never answers still times out", async () => {
+  const hang: LiveReader = () => new Promise(() => {});
+  const live = new LiveUsage({ antigravity: hang }, { sourceTimeoutMs: { antigravity: 5 } });
+  await live.refresh([antigravityAccount], true);
+  assert.match(live.get("agy").error ?? "", /did not answer/);
 });

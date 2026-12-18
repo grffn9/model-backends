@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
 import { EFFORT_SLOT } from "./effort.ts";
-import { BUILTIN_ADAPTERS, EFFORTS } from "./types.ts";
+import { BUILTIN_ADAPTERS, EFFORTS, LIVE_USAGE_SOURCES } from "./types.ts";
 import type {
   Account,
   AdapterName,
@@ -118,12 +118,13 @@ function parseLimit(value: unknown, where: string): LimitRule {
 function parseLiveUsage(value: unknown, where: string): LiveUsageConfig | undefined {
   if (value === undefined) return undefined;
   const raw = asRecord(value, where);
-  if (raw.source !== "copilot" && raw.source !== "claude" && raw.source !== "codex") {
-    throw new ConfigError(`${where}.source must be copilot, claude or codex`);
+  const source = LIVE_USAGE_SOURCES.find((name) => name === raw.source);
+  if (!source) {
+    throw new ConfigError(`${where}.source must be copilot, claude, codex or antigravity`);
   }
   // An empty folder, such as an unset ${VAR}, means the CLI's default sign-in.
   const configDir = raw.configDir === undefined ? "" : String(raw.configDir).trim();
-  return configDir ? { source: raw.source, configDir } : { source: raw.source };
+  return configDir ? { source, configDir } : { source };
 }
 
 function parseAccounts(value: unknown): Map<string, Account> {

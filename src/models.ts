@@ -3,10 +3,11 @@
  * agy's `agy models`, and each API's models endpoint. Listing bills nothing. The other CLIs
  * (Claude Code, Copilot, Codex) have no command that lists models, so they have no lister.
  */
-import crossSpawn from "cross-spawn";
 import { childEnv } from "./adapters/cli.ts";
 import { claudeCredential } from "./claude-auth.ts";
 import { EFFORT_SLOT } from "./effort.ts";
+import { runCli } from "./run-cli.ts";
+import type { RunCli } from "./run-cli.ts";
 import { EFFORTS } from "./types.ts";
 import type { Backend, Effort } from "./types.ts";
 
@@ -45,12 +46,7 @@ export interface ListerDeps {
   fetch?: typeof fetch;
   env?: Env;
   /** Runs a command in the given environment and resolves to its output; rejects if it fails. */
-  run?: (
-    command: string,
-    args: string[],
-    signal: AbortSignal,
-    env: Record<string, string>,
-  ) => Promise<string>;
+  run?: RunCli;
 }
 
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
@@ -174,35 +170,6 @@ export function parseAnthropicModels(body: unknown): ListedModel[] {
   return models;
 }
 
-/** Runs a CLI in the environment it is given, which childEnv has already stripped of keys. */
-function runCommand(
-  command: string,
-  args: string[],
-  signal: AbortSignal,
-  env: Record<string, string>,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = crossSpawn(command, args, {
-      env,
-      signal,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    let err = "";
-    child.stdout?.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
-    child.stderr?.on("data", (chunk: Buffer) => (err += chunk.toString("utf8")));
-    child.on("error", (error) => reject(new ModelListError(`${command} failed: ${error.message}`)));
-    child.on("close", (code) => {
-      if (code === 0) resolve(out);
-      else {
-        const detail = err.trim().split(/\r?\n/)[0] || `exit code ${code}`;
-        reject(new ModelListError(`${command} models failed: ${detail}`));
-      }
-    });
-  });
-}
-
 async function getJson(
   fetchFn: typeof fetch,
   url: string,
@@ -238,13 +205,20 @@ function apiKeyOf(backend: Backend, env: Env): string {
 export function modelLister(adapter: string, deps: ListerDeps = {}): ModelLister | undefined {
   const fetchFn = deps.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   const env = deps.env ?? process.env;
-  const run = deps.run ?? runCommand;
+  const run = deps.run ?? runCli;
   switch (adapter) {
     case "agy":
       return async (backend, signal) => {
         // The same environment a prompt to this backend gets: its env, its own sign-in, no keys.
         const childEnvironment = childEnv(backend, env);
-        const output = await run(backend.command ?? "agy", ["models"], signal, childEnvironment);
+        const output = await run(
+          backend.command ?? "agy",
+          ["models"],
+          signal,
+          childEnvironment,
+        ).catch((error: unknown) => {
+          throw new ModelListError(error instanceof Error ? error.message : "agy models failed");
+        });
         const models = parseAgyModels(output);
         if (!models.length) {
           throw new ModelListError("agy listed no models. Run agy once to check its sign-in");
