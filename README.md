@@ -10,7 +10,7 @@ Extracted from [model-switchboard](https://github.com/grffn9/model-switchboard).
 ## Install
 
 ```bash
-npm install github:grffn9/model-backends#v0.8.1
+npm install github:grffn9/model-backends#v0.9.0
 ```
 
 ### Stay up to date
