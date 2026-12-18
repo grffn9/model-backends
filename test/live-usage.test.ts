@@ -597,7 +597,7 @@ test("Codex usage is read with the ChatGPT sign-in in CODEX_HOME", async () => {
   const { readText } = claudeFiles({ [path.join(folder, "auth.json")]: codexSignIn(token) });
   const { fetch, requests } = fakeFetch(200, codexUsage);
   const read = codexReader({ fetch, readText, now: () => NOW });
-  const limits = await read(codexAccount(folder), signal);
+  const { limits } = await read(codexAccount(folder), signal);
   assert.deepEqual(
     limits.map((limit) => limit.window),
     ["5h", "week", "balance"],
@@ -605,6 +605,29 @@ test("Codex usage is read with the ChatGPT sign-in in CODEX_HOME", async () => {
   assert.equal(requests[0]?.url, "https://chatgpt.com/backend-api/wham/usage");
   assert.equal(requests[0]?.headers.authorization, `Bearer ${token}`);
   assert.equal(requests[0]?.headers["chatgpt-account-id"], "acct-1");
+});
+
+test("Codex usage comes with the plan OpenAI reports, named as OpenAI names it", async () => {
+  const readText = async () => JSON.stringify(codexSignIn());
+  const read = (body: unknown) =>
+    codexReader({ fetch: fakeFetch(200, body).fetch, readText, now: () => NOW })(
+      codexAccount("c"),
+      signal,
+    );
+  assert.equal((await read(codexUsage)).plan, "plus");
+
+  const unknown = await read({ ...codexUsage, plan_type: " self_serve_business_usage_based " });
+  assert.equal(unknown.plan, "self_serve_business_usage_based");
+  assert.deepEqual(
+    unknown.limits.map((limit) => limit.window),
+    ["5h", "week", "balance"],
+  );
+
+  for (const plan of [undefined, null, 7, " "]) {
+    const unread = await read({ ...codexUsage, plan_type: plan });
+    assert.equal(unread.plan, null, `plan_type ${String(plan)}`);
+    assert.equal(unread.limits.length, 3);
+  }
 });
 
 test("Codex usage without a folder reads the default ~/.codex sign-in", async () => {
@@ -735,6 +758,7 @@ test("live usage is read at most once per refresh interval", async () => {
   assert.equal(calls(), 1);
   assert.deepEqual(live.get("ghcp"), {
     limits: credits(10),
+    plan: null,
     checkedAt: NOW,
     error: null,
     retryAt: null,
@@ -746,6 +770,37 @@ test("live usage is read at most once per refresh interval", async () => {
   time.advance(30_000);
   await live.refresh([copilotAccount]);
   assert.equal(live.get("ghcp").limits?.[0]?.used, 20);
+});
+
+test("a plan the reader reports is kept with its limits, and goes when they get old", async () => {
+  const time = clock();
+  let plan: string | null = "pro";
+  const reader: LiveReader = async () => ({ limits: credits(10), plan });
+  const live = new LiveUsage(
+    { codex: reader, copilot: scriptedReader([credits(10)]).reader },
+    { ttlMs: 0, maxAgeMs: 600_000, now: time.now },
+  );
+  const codex = codexAccount();
+  assert.equal(live.get("codex").plan, null);
+
+  await live.refresh([codex, copilotAccount]);
+  assert.deepEqual(live.get("codex"), {
+    limits: credits(10),
+    plan: "pro",
+    checkedAt: NOW,
+    error: null,
+    retryAt: null,
+  });
+  assert.equal(live.get("ghcp").plan, null);
+
+  plan = null;
+  await live.refresh([codex]);
+  assert.equal(live.get("codex").plan, null);
+  plan = "plus";
+  await live.refresh([codex]);
+  time.advance(600_000);
+  assert.equal(live.get("codex").limits, null);
+  assert.equal(live.get("codex").plan, null);
 });
 
 test("a forced read skips the interval, as after switching billing source", async () => {
@@ -768,6 +823,7 @@ test("a failed read keeps the last good numbers for a while and says why", async
   await live.refresh([copilotAccount]);
   assert.deepEqual(live.get("ghcp"), {
     limits: credits(10),
+    plan: null,
     checkedAt: NOW,
     error: "GitHub returned HTTP 502",
     retryAt: null,
@@ -792,6 +848,7 @@ test("a rate-limited account is not asked again, even when forced, until the ret
   await live.refresh([copilotAccount]);
   assert.deepEqual(live.get("ghcp"), {
     limits: credits(10),
+    plan: null,
     checkedAt: NOW,
     error: "Claude is limiting how often usage can be checked",
     retryAt: NOW + 660_000,
@@ -878,6 +935,7 @@ test("accounts without live usage, or with no reader for it, are never read", as
   assert.equal(calls(), 0);
   assert.deepEqual(live.get("plain"), {
     limits: null,
+    plan: null,
     checkedAt: null,
     error: null,
     retryAt: null,
@@ -1017,7 +1075,13 @@ test("Antigravity usage is read in the background, so a slow agy never holds up 
   // Longer than timeoutMs allows other sources, since agy can take most of a minute to start.
   const live = new LiveUsage({ antigravity: slow }, { timeoutMs: 1, now: time.now });
   await live.refresh([antigravityAccount]);
-  assert.deepEqual(live.get("agy"), { limits: null, checkedAt: null, error: null, retryAt: null });
+  assert.deepEqual(live.get("agy"), {
+    limits: null,
+    plan: null,
+    checkedAt: null,
+    error: null,
+    retryAt: null,
+  });
 
   await new Promise((resolve) => setTimeout(resolve, 20));
   const checked = live.refresh([antigravityAccount], true);

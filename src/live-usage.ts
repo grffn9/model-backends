@@ -235,6 +235,15 @@ export function parseCodexUsage(body: unknown): LimitUsage[] {
   return [...found, ...modelLimits];
 }
 
+/**
+ * The plan OpenAI says the sign-in is on, as it names it, such as "plus" or "pro". A name this
+ * library doesn't know is kept as it is, so a new plan still shows up.
+ */
+function parseCodexPlan(body: unknown): string | null {
+  const plan = isRecord(body) ? body.plan_type : undefined;
+  return typeof plan === "string" && plan.trim() ? plan.trim() : null;
+}
+
 const ANTIGRAVITY_WINDOWS: Record<string, LimitWindow> = { "5h": "5h", weekly: "week" };
 
 /** The model families a quota group names: "Claude and GPT models" is Claude and GPT. */
@@ -321,7 +330,17 @@ export function modelHeadroom(limits: LimitUsage[], model: string): LimitUsage |
   );
 }
 
-export type LiveReader = (account: Account, signal: AbortSignal) => Promise<LimitUsage[]>;
+/** What a reader found: the provider's limits and, where it says, the plan the account is on. */
+export interface ProviderUsage {
+  limits: LimitUsage[];
+  /** The plan as the provider names it, or null when it didn't say. */
+  plan: string | null;
+}
+
+type Reader<T> = (account: Account, signal: AbortSignal) => Promise<T>;
+
+/** Reads an account's usage. A bare list of limits means the provider named no plan. */
+export type LiveReader = Reader<LimitUsage[] | ProviderUsage>;
 
 /** Seams for tests. Each defaults to the real thing. */
 export interface ReaderDeps {
@@ -406,7 +425,7 @@ async function getJson(
 }
 
 /** Reads Copilot credits with the same GitHub sign-in the Copilot CLI would use. */
-export function copilotReader(deps: ReaderDeps = {}): LiveReader {
+export function copilotReader(deps: ReaderDeps = {}): Reader<LimitUsage[]> {
   const fetchFn = deps.fetch ?? fetch;
   const env = deps.env ?? process.env;
   const run = deps.run ?? runCommand;
@@ -453,7 +472,7 @@ function parseSignIn(text: string | null): { token: string; expiresAt: number | 
  * Reads Claude subscription usage with the Claude Code sign-in in the account's config folder.
  * It never refreshes the sign-in, because that would replace the tokens Claude Code relies on.
  */
-export function claudeReader(deps: ReaderDeps = {}): LiveReader {
+export function claudeReader(deps: ReaderDeps = {}): Reader<LimitUsage[]> {
   const fetchFn = deps.fetch ?? fetch;
   const run = deps.run ?? runCommand;
   const read = deps.readText ?? readText;
@@ -519,10 +538,11 @@ function parseCodexSignIn(text: string | null): CodexSignIn {
 }
 
 /**
- * Reads Codex plan usage and credits with the ChatGPT sign-in in the account's CODEX_HOME.
- * Like the Claude reader, it never refreshes the sign-in: the Codex CLI owns those tokens.
+ * Reads Codex plan usage and credits, and the plan OpenAI names, with the ChatGPT sign-in in the
+ * account's CODEX_HOME. Like the Claude reader, it never refreshes the sign-in: the Codex CLI
+ * owns those tokens.
  */
-export function codexReader(deps: ReaderDeps = {}): LiveReader {
+export function codexReader(deps: ReaderDeps = {}): Reader<ProviderUsage> {
   const fetchFn = deps.fetch ?? fetch;
   const read = deps.readText ?? readText;
   const homedir = deps.homedir ?? os.homedir;
@@ -546,7 +566,7 @@ export function codexReader(deps: ReaderDeps = {}): LiveReader {
     const { status, body } = await getJson(fetchFn, CODEX_URL, headers, signal, "OpenAI", now);
     if (status === 401 || status === 403) throw new LiveUsageError(CODEX_EXPIRED);
     if (status !== 200) throw new LiveUsageError(`OpenAI returned HTTP ${status}`);
-    return parseCodexUsage(body);
+    return { limits: parseCodexUsage(body), plan: parseCodexPlan(body) };
   };
 }
 
@@ -559,7 +579,7 @@ const AGY_SIGNED_OUT =
  * It starts no conversation and spends no quota. Google allows running the unmodified CLI but
  * not using its sign-in anywhere else, so the sign-in itself is never read here.
  */
-export function antigravityReader(deps: ReaderDeps = {}): LiveReader {
+export function antigravityReader(deps: ReaderDeps = {}): Reader<LimitUsage[]> {
   const env = deps.env ?? process.env;
   const run = deps.runCli ?? runCliCommand;
   return async (_account, signal) => {
@@ -588,6 +608,11 @@ export function antigravityReader(deps: ReaderDeps = {}): LiveReader {
 export interface LiveReading {
   /** The provider's limits, or null when there is no recent good reading. */
   limits: LimitUsage[] | null;
+  /**
+   * The plan the provider says the account is on, as it names it, such as Codex's "plus". Null
+   * when it didn't say, or when there is no recent good reading.
+   */
+  plan: string | null;
   checkedAt: number | null;
   error: string | null;
   /** While the provider is rate-limiting reads, when it will next be asked. */
@@ -706,6 +731,7 @@ export class LiveUsage {
     const now = this.now();
     const entry = this.entries.get(account.id) ?? {
       limits: null,
+      plan: null,
       checkedAt: null,
       error: null,
       retryAt: null,
@@ -723,8 +749,9 @@ export class LiveUsage {
     const timeoutMs = this.sourceTimeoutMs[source as LiveUsageSource] ?? this.timeoutMs;
     entry.pending = withTimeout((signal) => reader(account, signal), timeoutMs)
       .then(
-        (limits) => {
-          entry.limits = limits;
+        (found) => {
+          entry.limits = Array.isArray(found) ? found : found.limits;
+          entry.plan = Array.isArray(found) ? null : found.plan;
           entry.checkedAt = this.now();
           entry.error = null;
           entry.retryAt = null;
@@ -750,11 +777,12 @@ export class LiveUsage {
 
   get(accountId: string): LiveReading {
     const entry = this.entries.get(accountId);
-    if (!entry) return { limits: null, checkedAt: null, error: null, retryAt: null };
+    if (!entry) return { limits: null, plan: null, checkedAt: null, error: null, retryAt: null };
     const now = this.now();
     const recent = entry.checkedAt !== null && now - entry.checkedAt < this.maxAgeMs;
     return {
       limits: recent ? entry.limits : null,
+      plan: recent ? entry.plan : null,
       checkedAt: entry.checkedAt,
       error: entry.error,
       retryAt: entry.retryAt !== null && entry.retryAt > now ? entry.retryAt : null,
