@@ -214,6 +214,8 @@ test("Codex runs one tool-free turn that reads the prompt from stdin", () => {
     assert.ok(configs.includes(`features.${feature}=false`), feature);
   }
   assert.ok(configs.includes("web_search=disabled"));
+  // Turning features.multi_agent off leaves the tools that start subagents; this removes them.
+  assert.ok(configs.includes("agents.enabled=false"));
   // Some models default to the Fast tier, which spends credits twice as fast.
   assert.ok(configs.includes("service_tier=default"));
 });
@@ -264,7 +266,7 @@ test("agent invocations turn tools on and skip approvals", () => {
   for (const flag of ["--sandbox", "--ignore-user-config", "--ignore-rules"]) {
     assert.ok(!codex.includes(flag), flag);
   }
-  assert.ok(!codex.some((arg) => arg.startsWith("features.") || arg.startsWith("web_search")));
+  assert.ok(!codex.some((arg) => /^(?:features|agents)\.|^web_search/.test(arg)));
   assert.ok(codex.includes("service_tier=default"));
   assert.ok(codex.includes("--ephemeral"));
   assert.equal(codex.at(-1), "-");

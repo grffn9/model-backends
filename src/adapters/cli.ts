@@ -95,6 +95,8 @@ const CODEX_TOOL_FEATURES = [
 const CODEX_TOOLS_OFF = [
   ...CODEX_TOOL_FEATURES.map((feature) => `features.${feature}=false`),
   "web_search=disabled",
+  // Some models get the tools that start subagents even with features.multi_agent off.
+  "agents.enabled=false",
 ];
 /**
  * The image types Codex reads, with the extension each is saved under. Codex drops an image of any
