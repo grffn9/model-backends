@@ -1,7 +1,7 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
@@ -12,6 +12,7 @@ import type { StreamEvent } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
 import type {
   Adapter,
+  Attachment,
   Backend,
   ChatMessage,
   Effort,
@@ -95,6 +96,16 @@ const CODEX_TOOLS_OFF = [
   ...CODEX_TOOL_FEATURES.map((feature) => `features.${feature}=false`),
   "web_search=disabled",
 ];
+/**
+ * The image types Codex reads, with the extension each is saved under. Codex drops an image of any
+ * other type and answers as if nothing had been attached, so no other type is sent to it.
+ */
+const CODEX_IMAGES: Readonly<Record<string, string>> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+};
 
 export type SpawnFn = (
   command: string,
@@ -169,6 +180,8 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * keep one. `sessionId` is the session's id when it is known up front: Claude Code and Copilot
  * start a new one under an id they are given, while Codex and Antigravity name their own and
  * print it (see agent-stream.ts).
+ *
+ * `images` are the paths of image files to attach. Only Codex takes them.
  */
 export function buildInvocation(
   backend: Backend,
@@ -178,6 +191,7 @@ export function buildInvocation(
   unattended?: { mcpConfig?: string },
   session?: GenerateInput["session"],
   usageFile?: string,
+  images: string[] = [],
 ): {
   args: string[];
   stdin?: string;
@@ -279,6 +293,8 @@ export function buildInvocation(
           "--skip-git-repo-check",
           // Unless the session is kept, keeps these runs out of the user's own session list.
           ...(kept ? [] : ["--ephemeral"]),
+          // --image takes every argument that follows it, so = keeps each to its own path.
+          ...images.map((image) => `--image=${image}`),
           ...(resume ? [resume] : ["--color", "never"]),
           "-",
         ],
@@ -321,6 +337,11 @@ function sandboxDir(): string {
   const folder = path.join(os.tmpdir(), "model-backends-sandbox");
   mkdirSync(folder, { recursive: true });
   return folder;
+}
+
+/** A new file for one of a prompt's images, in the sandbox folder. */
+function imageFilePath(image: Attachment): string {
+  return path.join(sandboxDir(), `${randomUUID()}.${CODEX_IMAGES[image.mime]}`);
 }
 
 /** A new file for Copilot to write one run's usage to, outside the folder it works in. */
@@ -432,18 +453,24 @@ export function createCliAdapter(
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
   agentTimeoutMs: number = AGENT_TIMEOUT_MS,
 ): Adapter {
-  return async function* (backend, input) {
-    if (input.attachments.length) {
-      throw new BackendError("unavailable", `${backend.label} cannot read attachments`);
-    }
+  async function* run(
+    backend: Backend,
+    input: GenerateInput,
+    images: string[],
+  ): AsyncGenerator<OutputEvent> {
     const agent = Boolean(input.folder);
     const usageFile = backend.adapter === "copilot" ? usageFilePath() : undefined;
     const mcpConfig = input.folder ? path.join(input.folder, ".mcp.json") : "";
     const session = agent ? input.session : undefined;
     // A session carried on has the conversation and instructions already, so it gets the new turn.
-    const prompt = session?.id
+    const text = session?.id
       ? (input.messages.at(-1)?.content ?? "")
       : flatten(input.messages, input.instructions);
+    // Codex refuses an empty prompt, even with an image to look at.
+    const prompt =
+      images.length && !text.trim()
+        ? `See the attached image${images.length > 1 ? "s" : ""}.`
+        : text;
     const { args, stdin, json, env, sessionId } = buildInvocation(
       backend,
       prompt,
@@ -452,6 +479,7 @@ export function createCliAdapter(
       input.unattended ? { mcpConfig: existsSync(mcpConfig) ? mcpConfig : undefined } : undefined,
       session,
       usageFile,
+      images,
     );
     const command = backend.command ?? backend.adapter;
     const child = spawn(command, args, {
@@ -564,6 +592,26 @@ export function createCliAdapter(
       input.signal.removeEventListener("abort", stop);
       if (child.exitCode === null && child.signalCode === null) stop();
       if (usageFile) rmSync(usageFile, { force: true });
+    }
+  }
+
+  return async function* (backend, input) {
+    for (const { mime } of input.attachments) {
+      if (backend.adapter !== "codex" || !Object.hasOwn(CODEX_IMAGES, mime)) {
+        throw new BackendError("unavailable", `${backend.label} cannot read ${mime} files`);
+      }
+    }
+    const images: string[] = [];
+    try {
+      for (const image of input.attachments) {
+        const file = imageFilePath(image);
+        images.push(file);
+        // Readable only by this user, since the temp folder is shared on Linux.
+        writeFileSync(file, Buffer.from(image.data, "base64"), { mode: 0o600 });
+      }
+      yield* run(backend, input, images);
+    } finally {
+      for (const image of images) rmSync(image, { force: true });
     }
   };
 }

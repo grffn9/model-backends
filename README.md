@@ -77,6 +77,10 @@ for await (const event of runWithFallback({
 | `withoutSecrets`                                     | Strips API keys and OAuth client secrets from a child process environment, so a subscription CLI is never billed as API.                                                                                                                                                                                                                                                |
 | `BackendError`                                       | Every failure has a `kind`: `rate_limit`, `auth`, `unavailable`, `timeout`, `bad_request`, `refused` or `cancelled`.                                                                                                                                                                                                                                                    |
 
+## Attachments
+
+The Claude, Gemini and OpenAI-compatible adapters send attachments with the prompt. Of the CLIs, only Codex takes any: PNG, JPEG, GIF and WebP images, each written to the sandbox folder for `codex exec --image` and deleted when the run ends. A CLI given anything else fails as `unavailable` before it starts, so `runWithFallback` moves on to the next backend.
+
 ## Token usage
 
 Every adapter yields a `usage` event with the tokens its provider reported: `inputTokens` (cache reads and writes included) and `outputTokens` (reasoning included), plus `cachedInputTokens`, `cacheWriteTokens`, `reasoningTokens`, `costUsd` and Copilot AI `credits` where the provider gives them. A call with no `usage` event reported nothing, so any count for it is a guess.
