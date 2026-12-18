@@ -5,6 +5,7 @@ import { test } from "node:test";
 import {
   antigravityReader,
   claudeReader,
+  codexCredentialsStore,
   codexReader,
   copilotReader,
   LiveUsage,
@@ -728,6 +729,48 @@ test("a missing, API-key or expired Codex sign-in is not sent and says what to d
     message: /expired.*codex/i,
   });
   assert.equal(requests.length, 0);
+});
+
+test("a Codex sign-in kept in the keyring says to set the store to file", async () => {
+  const { fetch, requests } = fakeFetch(200, codexUsage);
+  const config = path.join("c", "config.toml");
+  const reader = (toml: string | null) =>
+    codexReader({
+      fetch,
+      readText: async (file) => (file === config ? toml : null),
+      now: () => NOW,
+    })(codexAccount("c"), signal);
+
+  for (const store of ["keyring", "auto"]) {
+    await assert.rejects(reader(`model = "gpt-5"\ncli_auth_credentials_store = "${store}"\n`), {
+      name: "LiveUsageError",
+      message: new RegExp(
+        `keyring \\(cli_auth_credentials_store = "${store}".*isn't supported\\. Set it to "file", then run codex login`,
+      ),
+    });
+  }
+  for (const toml of [null, 'model = "gpt-5"\n', 'cli_auth_credentials_store = "file"\n']) {
+    await assert.rejects(reader(toml), {
+      name: "LiveUsageError",
+      message: "No Codex sign-in in c. Run codex login",
+    });
+  }
+  assert.equal(requests.length, 0);
+});
+
+test("only Codex's top-level credentials store setting counts", () => {
+  assert.equal(
+    codexCredentialsStore("cli_auth_credentials_store='keyring' # opt-in\r\n"),
+    "keyring",
+  );
+  assert.equal(codexCredentialsStore('  cli_auth_credentials_store = "Auto"'), "auto");
+  assert.equal(
+    codexCredentialsStore('[profiles.work]\ncli_auth_credentials_store = "keyring"\n'),
+    null,
+  );
+  assert.equal(codexCredentialsStore('# cli_auth_credentials_store = "keyring"'), null);
+  assert.equal(codexCredentialsStore('cli_auth_credentials_store = ""'), null);
+  assert.equal(codexCredentialsStore(null), null);
 });
 
 test("a rejected Codex sign-in and an outage are reported plainly", async () => {
