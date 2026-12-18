@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
@@ -218,6 +218,28 @@ test("Codex runs one tool-free turn that reads the prompt from stdin", () => {
   assert.ok(configs.includes("agents.enabled=false"));
   // Some models default to the Fast tier, which spends credits twice as fast.
   assert.ok(configs.includes("service_tier=default"));
+});
+
+test("Codex gets each image as its own --image=path, so the flag can't take the prompt too", () => {
+  const images = ["/tmp/1.png", "/tmp/2.png"];
+  for (const session of [undefined, { id: "abc-123" }]) {
+    const { args } = buildInvocation(
+      makeBackend({ id: "x", adapter: "codex" }),
+      "hi",
+      undefined,
+      session !== undefined,
+      undefined,
+      session,
+      undefined,
+      images,
+    );
+    assert.deepEqual(
+      args.filter((arg) => arg.startsWith("--image")),
+      ["--image=/tmp/1.png", "--image=/tmp/2.png"],
+    );
+    assert.ok(args.indexOf("--image=/tmp/1.png") > args.indexOf("resume"));
+    assert.equal(args.at(-1), "-");
+  }
 });
 
 test("agent invocations turn tools on and skip approvals", () => {
@@ -482,6 +504,132 @@ test("CLI adapter runs chats in the empty sandbox and agents in their folder", a
     assert.equal(realpathSync(agent), realpathSync(folder));
   } finally {
     rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+const PNG = {
+  name: "shot.png",
+  mime: "image/png",
+  data: Buffer.from("png bytes").toString("base64"),
+};
+const JPG = {
+  name: "a, b.jpg",
+  mime: "image/jpeg",
+  data: Buffer.from("jpg bytes").toString("base64"),
+};
+
+/**
+ * Stands in for Codex: answers with each --image file's path and contents and the prompt it read,
+ * as JSON in a Codex reply, then runs `after`. `images` collects the paths it was given.
+ */
+function fakeCodex(after = "") {
+  const images: string[] = [];
+  const script = `
+    const { readFileSync } = require("node:fs");
+    const paths = process.argv.filter((arg) => arg.startsWith("--image=")).map((arg) => arg.slice(8));
+    let prompt = "";
+    process.stdin.on("data", (chunk) => (prompt += chunk));
+    process.stdin.on("end", () => {
+      const files = paths.map((path) => ({ path, text: readFileSync(path, "utf8") }));
+      const item = { type: "agent_message", text: JSON.stringify({ files, prompt }) };
+      const usage = { input_tokens: 1, output_tokens: 1 };
+      process.stdout.write(JSON.stringify({ type: "item.completed", item }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "turn.completed", usage }) + "\\n");
+      ${after}
+    });`;
+  const spawnFn = ((_command, args, options) => {
+    images.push(...args.filter((arg) => arg.startsWith("--image=")).map((arg) => arg.slice(8)));
+    return spawn(process.execPath, ["-e", script, "--", ...args], options);
+  }) as SpawnFn;
+  return { spawnFn, images };
+}
+
+const codex = makeBackend({ id: "c", label: "Codex", adapter: "codex" });
+
+test("Codex reads attached images from files in the sandbox, gone after the run", async () => {
+  const { spawnFn, images } = fakeCodex();
+  const events = await drain(createCliAdapter(spawnFn), codex, input({ attachments: [PNG, JPG] }));
+  const seen = JSON.parse(textOf(events)) as { files: { path: string; text: string }[] };
+  assert.deepEqual(
+    seen.files.map((file) => [path.extname(file.path), file.text]),
+    [
+      [".png", "png bytes"],
+      [".jpg", "jpg bytes"],
+    ],
+  );
+  assert.equal(images.length, 2);
+  for (const image of images) {
+    assert.equal(path.basename(path.dirname(image)), "model-backends-sandbox");
+    assert.ok(!existsSync(image), image);
+  }
+});
+
+test("Codex's image files are deleted when the run fails, is cancelled or can't start", async () => {
+  const failing = fakeCodex("process.exitCode = 1;");
+  await assert.rejects(
+    drain(createCliAdapter(failing.spawnFn), codex, input({ attachments: [PNG] })),
+    (error: BackendError) => error.kind === "unavailable",
+  );
+
+  const hanging = fakeCodex("setInterval(() => {}, 1000);");
+  const controller = new AbortController();
+  await assert.rejects(
+    async () => {
+      const request = input({ attachments: [PNG], signal: controller.signal });
+      for await (const event of createCliAdapter(hanging.spawnFn)(codex, request)) {
+        if (event.type === "usage") controller.abort();
+      }
+    },
+    (error: BackendError) => error.kind === "cancelled",
+  );
+
+  const unstartable: string[] = [];
+  const throwing = ((_command, args) => {
+    unstartable.push(
+      ...args.filter((arg) => arg.startsWith("--image=")).map((arg) => arg.slice(8)),
+    );
+    assert.ok(unstartable.every((image) => existsSync(image)));
+    throw new Error("spawn EPERM");
+  }) as SpawnFn;
+  await assert.rejects(
+    drain(createCliAdapter(throwing), codex, input({ attachments: [PNG] })),
+    /spawn EPERM/,
+  );
+
+  for (const images of [failing.images, hanging.images, unstartable]) {
+    assert.equal(images.length, 1);
+    assert.ok(!existsSync(images[0] as string));
+  }
+});
+
+test("an image sent to Codex with no text still has a prompt, since Codex refuses an empty one", async () => {
+  const request = input({ messages: [{ role: "user", content: " " }], attachments: [PNG] });
+  const events = await drain(createCliAdapter(fakeCodex().spawnFn), codex, request);
+  const { prompt } = JSON.parse(textOf(events)) as { prompt: string };
+  assert.equal(prompt, "See the attached image.");
+});
+
+test("a CLI is never started with an attachment it can't read, so another backend takes it", async () => {
+  const pdf = { name: "a.pdf", mime: "application/pdf", data: "AA==" };
+  // Codex would drop an image it can't decode and answer as if nothing had been attached.
+  const heic = { name: "a.heic", mime: "image/heic", data: "AA==" };
+  const cases = [
+    ["codex", [pdf], /cannot read application\/pdf/],
+    ["codex", [PNG, heic], /cannot read image\/heic/],
+    ["claude-cli", [PNG], /cannot read image\/png/],
+    ["copilot", [PNG], /cannot read image\/png/],
+    ["agy", [PNG], /cannot read image\/png/],
+  ] as const;
+  const never = (() => assert.fail("started the CLI")) as SpawnFn;
+  for (const [adapter, attachments, message] of cases) {
+    await assert.rejects(
+      drain(
+        createCliAdapter(never),
+        makeBackend({ id: "c", adapter }),
+        input({ attachments: [...attachments] }),
+      ),
+      (error: BackendError) => error.kind === "unavailable" && message.test(error.message),
+    );
   }
 });
 
