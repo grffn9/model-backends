@@ -5,6 +5,7 @@ import { test } from "node:test";
 import {
   antigravityReader,
   claudeReader,
+  codexCredentialsStore,
   codexReader,
   copilotReader,
   LiveUsage,
@@ -431,7 +432,9 @@ test("Copilot usage is read with a GitHub token from the environment", async () 
   const { fetch, requests } = fakeFetch(200, copilotExhausted);
   const { run, runs } = fakeRun();
   const read = copilotReader({ fetch, run, env: { GH_TOKEN: "env-token" } });
-  const [limit] = await read(copilotAccount, signal);
+  const {
+    limits: [limit],
+  } = await read(copilotAccount, signal);
   assert.equal(limit?.metric, "credits");
   assert.equal(requests[0]?.url, "https://api.github.com/copilot_internal/user");
   assert.equal(requests[0]?.headers.authorization, "token env-token");
@@ -473,6 +476,40 @@ test("a rejected GitHub token and an outage are reported plainly", async () => {
   });
 });
 
+test("Copilot usage comes with the plan GitHub reports, named as GitHub names it", async () => {
+  const read = (body: unknown) =>
+    copilotReader({
+      fetch: fakeFetch(200, body).fetch,
+      run: fakeRun().run,
+      env: { GH_TOKEN: "t" },
+    })(copilotAccount, signal);
+  assert.equal((await read(copilotExhausted)).plan, "enterprise");
+
+  const unknown = await read({ ...copilotExhausted, copilot_plan: " individual_max_2027 " });
+  assert.equal(unknown.plan, "individual_max_2027");
+  assert.equal(unknown.limits.length, 1);
+
+  for (const plan of [undefined, null, 7, " "]) {
+    const unread = await read({ ...copilotExhausted, copilot_plan: plan });
+    assert.equal(unread.plan, null, `copilot_plan ${String(plan)}`);
+    assert.equal(unread.limits.length, 1);
+  }
+});
+
+test("an unlimited Copilot plan still names its plan", async () => {
+  const unlimited = {
+    ...copilotExhausted,
+    copilot_plan: "business",
+    quota_snapshots: { premium_interactions: { unlimited: true } },
+  };
+  const read = copilotReader({
+    fetch: fakeFetch(200, unlimited).fetch,
+    run: fakeRun().run,
+    env: { GH_TOKEN: "t" },
+  });
+  assert.deepEqual(await read(copilotAccount, signal), { limits: [], plan: "business" });
+});
+
 const claudeAccount = (configDir?: string) =>
   makeAccount("max", { liveUsage: { source: "claude", configDir } });
 
@@ -494,7 +531,7 @@ test("Claude usage is read with the Claude Code sign-in in the account's folder"
   const { readText } = claudeFiles({ [path.join(folder, ".credentials.json")]: signIn("abc") });
   const { fetch, requests } = fakeFetch(200, claudeUsage);
   const read = claudeReader({ fetch, readText, run: fakeRun().run, now: () => NOW });
-  const limits = await read(claudeAccount(folder), signal);
+  const { limits } = await read(claudeAccount(folder), signal);
   assert.deepEqual(
     limits.map((limit) => [limit.window, limit.used]),
     [
@@ -505,6 +542,31 @@ test("Claude usage is read with the Claude Code sign-in in the account's folder"
   assert.equal(requests[0]?.url, "https://api.anthropic.com/api/oauth/usage");
   assert.equal(requests[0]?.headers.authorization, "Bearer abc");
   assert.equal(requests[0]?.headers["anthropic-beta"], "oauth-2025-04-20");
+});
+
+test("Claude usage comes with the plan its sign-in is on, as Claude Code stores it", async () => {
+  const folder = path.join("profiles", "max");
+  const file = path.join(folder, ".credentials.json");
+  const read = async (subscriptionType: unknown) => {
+    const stored = signIn("abc");
+    const { readText } = claudeFiles({
+      [file]: { claudeAiOauth: { ...stored.claudeAiOauth, subscriptionType } },
+    });
+    const { fetch } = fakeFetch(200, claudeUsage);
+    return claudeReader({ fetch, readText, run: fakeRun().run, now: () => NOW })(
+      claudeAccount(folder),
+      signal,
+    );
+  };
+  assert.equal((await read("max")).plan, "max");
+  const unknown = await read(" max_ultra ");
+  assert.equal(unknown.plan, "max_ultra");
+  assert.equal(unknown.limits.length, 2);
+  for (const plan of [undefined, null, 7, " "]) {
+    const unread = await read(plan);
+    assert.equal(unread.plan, null, `subscriptionType ${String(plan)}`);
+    assert.equal(unread.limits.length, 2);
+  }
 });
 
 test("Claude usage without a folder reads the default ~/.claude sign-in", async () => {
@@ -667,6 +729,48 @@ test("a missing, API-key or expired Codex sign-in is not sent and says what to d
     message: /expired.*codex/i,
   });
   assert.equal(requests.length, 0);
+});
+
+test("a Codex sign-in kept in the keyring says to set the store to file", async () => {
+  const { fetch, requests } = fakeFetch(200, codexUsage);
+  const config = path.join("c", "config.toml");
+  const reader = (toml: string | null) =>
+    codexReader({
+      fetch,
+      readText: async (file) => (file === config ? toml : null),
+      now: () => NOW,
+    })(codexAccount("c"), signal);
+
+  for (const store of ["keyring", "auto"]) {
+    await assert.rejects(reader(`model = "gpt-5"\ncli_auth_credentials_store = "${store}"\n`), {
+      name: "LiveUsageError",
+      message: new RegExp(
+        `keyring \\(cli_auth_credentials_store = "${store}".*isn't supported\\. Set it to "file", then run codex login`,
+      ),
+    });
+  }
+  for (const toml of [null, 'model = "gpt-5"\n', 'cli_auth_credentials_store = "file"\n']) {
+    await assert.rejects(reader(toml), {
+      name: "LiveUsageError",
+      message: "No Codex sign-in in c. Run codex login",
+    });
+  }
+  assert.equal(requests.length, 0);
+});
+
+test("only Codex's top-level credentials store setting counts", () => {
+  assert.equal(
+    codexCredentialsStore("cli_auth_credentials_store='keyring' # opt-in\r\n"),
+    "keyring",
+  );
+  assert.equal(codexCredentialsStore('  cli_auth_credentials_store = "Auto"'), "auto");
+  assert.equal(
+    codexCredentialsStore('[profiles.work]\ncli_auth_credentials_store = "keyring"\n'),
+    null,
+  );
+  assert.equal(codexCredentialsStore('# cli_auth_credentials_store = "keyring"'), null);
+  assert.equal(codexCredentialsStore('cli_auth_credentials_store = ""'), null);
+  assert.equal(codexCredentialsStore(null), null);
 });
 
 test("a rejected Codex sign-in and an outage are reported plainly", async () => {

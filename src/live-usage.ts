@@ -236,12 +236,11 @@ export function parseCodexUsage(body: unknown): LimitUsage[] {
 }
 
 /**
- * The plan OpenAI says the sign-in is on, as it names it, such as "plus" or "pro". A name this
- * library doesn't know is kept as it is, so a new plan still shows up.
+ * A plan as the provider names it, such as OpenAI's "plus" or GitHub's "individual", or null when
+ * it gave none. A name this library doesn't know is kept as it is, so a new plan still shows up.
  */
-function parseCodexPlan(body: unknown): string | null {
-  const plan = isRecord(body) ? body.plan_type : undefined;
-  return typeof plan === "string" && plan.trim() ? plan.trim() : null;
+function planName(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 const ANTIGRAVITY_WINDOWS: Record<string, LimitWindow> = { "5h": "5h", weekly: "week" };
@@ -424,8 +423,11 @@ async function getJson(
   return { status: response.status, body };
 }
 
-/** Reads Copilot credits with the same GitHub sign-in the Copilot CLI would use. */
-export function copilotReader(deps: ReaderDeps = {}): Reader<LimitUsage[]> {
+/**
+ * Reads Copilot credits, and the plan GitHub names in copilot_plan, with the same GitHub sign-in
+ * the Copilot CLI would use.
+ */
+export function copilotReader(deps: ReaderDeps = {}): Reader<ProviderUsage> {
   const fetchFn = deps.fetch ?? fetch;
   const env = deps.env ?? process.env;
   const run = deps.run ?? runCommand;
@@ -452,27 +454,41 @@ export function copilotReader(deps: ReaderDeps = {}): Reader<LimitUsage[]> {
       );
     }
     if (status !== 200) throw new LiveUsageError(`GitHub returned HTTP ${status}`);
-    return parseCopilotQuota(body);
+    return {
+      limits: parseCopilotQuota(body),
+      plan: planName(isRecord(body) ? body.copilot_plan : undefined),
+    };
   };
 }
 
-function parseSignIn(text: string | null): { token: string; expiresAt: number | null } | null {
+type ClaudeSignIn = { token: string; expiresAt: number | null; plan: string | null };
+
+/**
+ * Reads the sign-in Claude Code stores. Its subscriptionType is the plan Anthropic gave Claude
+ * Code for the account, such as "pro" or "max"; Claude's usage reply names none.
+ */
+function parseSignIn(text: string | null): ClaudeSignIn | null {
   if (!text) return null;
   try {
     const oauth = (JSON.parse(text) as { claudeAiOauth?: Raw }).claudeAiOauth;
     if (typeof oauth?.accessToken !== "string" || !oauth.accessToken) return null;
     const expiresAt = Number(oauth.expiresAt);
-    return { token: oauth.accessToken, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
+    return {
+      token: oauth.accessToken,
+      expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
+      plan: planName(oauth.subscriptionType),
+    };
   } catch {
     return null;
   }
 }
 
 /**
- * Reads Claude subscription usage with the Claude Code sign-in in the account's config folder.
- * It never refreshes the sign-in, because that would replace the tokens Claude Code relies on.
+ * Reads Claude subscription usage with the Claude Code sign-in in the account's config folder,
+ * and the plan that sign-in is on. It never refreshes the sign-in, because that would replace
+ * the tokens Claude Code relies on.
  */
-export function claudeReader(deps: ReaderDeps = {}): Reader<LimitUsage[]> {
+export function claudeReader(deps: ReaderDeps = {}): Reader<ProviderUsage> {
   const fetchFn = deps.fetch ?? fetch;
   const run = deps.run ?? runCommand;
   const read = deps.readText ?? readText;
@@ -504,7 +520,7 @@ export function claudeReader(deps: ReaderDeps = {}): Reader<LimitUsage[]> {
     );
     if (status === 401 || status === 403) throw new LiveUsageError(CLAUDE_EXPIRED);
     if (status !== 200) throw new LiveUsageError(`Claude returned HTTP ${status}`);
-    return parseClaudeUsage(body);
+    return { limits: parseClaudeUsage(body), plan: signIn.plan };
   };
 }
 
@@ -538,6 +554,40 @@ function parseCodexSignIn(text: string | null): CodexSignIn {
 }
 
 /**
+ * Where Codex's config.toml says to keep the sign-in, from its top-level
+ * `cli_auth_credentials_store` key ("file", "keyring" or "auto"), or null if it isn't set.
+ */
+export function codexCredentialsStore(toml: string | null): string | null {
+  if (!toml) return null;
+  for (const line of toml.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    // Keys after the first [table] header belong to that table, not to Codex's top level.
+    if (trimmed.startsWith("[")) return null;
+    const match = /^cli_auth_credentials_store\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/.exec(
+      trimmed,
+    );
+    if (match) return (match[1] ?? match[2] ?? "").trim().toLowerCase() || null;
+  }
+  return null;
+}
+
+/** What to say when CODEX_HOME has no auth.json, which depends on where Codex keeps the sign-in. */
+async function missingCodexSignIn(
+  folder: string,
+  read: (file: string) => Promise<string | null>,
+): Promise<string> {
+  const store = codexCredentialsStore(await read(path.join(folder, "config.toml")));
+  if (store === "keyring" || store === "auto") {
+    return (
+      `Codex keeps its sign-in in the system keyring (cli_auth_credentials_store = "${store}" ` +
+      `in ${path.join(folder, "config.toml")}), which isn't supported. Set it to "file", ` +
+      "then run codex login"
+    );
+  }
+  return `No Codex sign-in in ${folder}. Run codex login`;
+}
+
+/**
  * Reads Codex plan usage and credits, and the plan OpenAI names, with the ChatGPT sign-in in the
  * account's CODEX_HOME. Like the Claude reader, it never refreshes the sign-in: the Codex CLI
  * owns those tokens.
@@ -555,7 +605,7 @@ export function codexReader(deps: ReaderDeps = {}): Reader<ProviderUsage> {
         "Codex is signed in with an API key, which has no ChatGPT usage or credits. Run codex login",
       );
     }
-    if (!signIn) throw new LiveUsageError(`No Codex sign-in in ${folder}. Run codex login`);
+    if (!signIn) throw new LiveUsageError(await missingCodexSignIn(folder, read));
     const expiresAt = jwtExpiry(signIn.token);
     if (expiresAt !== null && expiresAt <= now()) throw new LiveUsageError(CODEX_EXPIRED);
     const headers: Record<string, string> = {
@@ -566,7 +616,10 @@ export function codexReader(deps: ReaderDeps = {}): Reader<ProviderUsage> {
     const { status, body } = await getJson(fetchFn, CODEX_URL, headers, signal, "OpenAI", now);
     if (status === 401 || status === 403) throw new LiveUsageError(CODEX_EXPIRED);
     if (status !== 200) throw new LiveUsageError(`OpenAI returned HTTP ${status}`);
-    return { limits: parseCodexUsage(body), plan: parseCodexPlan(body) };
+    return {
+      limits: parseCodexUsage(body),
+      plan: planName(isRecord(body) ? body.plan_type : undefined),
+    };
   };
 }
 
