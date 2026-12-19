@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -484,6 +485,48 @@ function parseSignIn(text: string | null): ClaudeSignIn | null {
 }
 
 /**
+ * The keychain items that can hold a Claude config folder's sign-in on macOS, likeliest first.
+ * Claude Code calls the item "Claude Code-credentials" when CLAUDE_CONFIG_DIR is unset, and
+ * otherwise adds the first 8 hex digits of the SHA-256 of that variable's exact text (in Unicode
+ * NFC), without resolving the path. So the folder as written comes first, then the other ways
+ * the same folder may have been spelled at sign-in: "~" expanded, with or without a final slash.
+ * The default item is never tried for a custom folder, since it can be another account's.
+ */
+function keychainServices(custom: string | undefined, home: string): string[] {
+  if (!custom) return [KEYCHAIN_SERVICE];
+  const expanded = custom.replace(/^~(?=\/|$)/, () => home);
+  const bare = expanded.replace(/(.)\/+$/, "$1");
+  return [...new Set([custom, bare, `${bare}/`])].map((folder) => {
+    const hash = createHash("sha256").update(folder.normalize("NFC")).digest("hex");
+    return `${KEYCHAIN_SERVICE}-${hash.slice(0, 8)}`;
+  });
+}
+
+/**
+ * Reads the first of these keychain items that holds a Claude sign-in, or null if none does.
+ * Throws when an item is there but macOS won't hand it over, rather than trying the rest, so a
+ * refused prompt isn't followed by more.
+ */
+async function keychainSignIn(
+  run: NonNullable<ReaderDeps["run"]>,
+  services: string[],
+): Promise<ClaudeSignIn | null> {
+  for (const service of services) {
+    const find = ["find-generic-password", "-s", service];
+    const secret = await run("security", [...find, "-w"]);
+    const signIn = parseSignIn(secret);
+    if (signIn) return signIn;
+    // Without -w, security only lists the item, which needs no permission.
+    if (secret === null && (await run("security", find)) !== null) {
+      throw new LiveUsageError(
+        `macOS didn't allow reading "${service}" in the keychain. Unlock the login keychain, and choose Always Allow if macOS asks`,
+      );
+    }
+  }
+  return null;
+}
+
+/**
  * Reads Claude subscription usage with the Claude Code sign-in in the account's config folder,
  * and the plan that sign-in is on. It never refreshes the sign-in, because that would replace
  * the tokens Claude Code relies on.
@@ -498,12 +541,12 @@ export function claudeReader(deps: ReaderDeps = {}): Reader<ProviderUsage> {
   return async (account, signal) => {
     const custom = account.liveUsage?.configDir?.trim();
     const folder = custom || path.join(homedir(), ".claude");
-    let text = await read(path.join(folder, ".credentials.json"));
-    // On macOS, Claude Code keeps the default sign-in in the keychain instead of a file.
-    if (text === null && !custom && platform === "darwin") {
-      text = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
-    }
-    const signIn = parseSignIn(text);
+    const text = await read(path.join(folder, ".credentials.json"));
+    // On macOS, Claude Code keeps sign-ins in the keychain instead of a file.
+    const signIn =
+      text === null && platform === "darwin"
+        ? await keychainSignIn(run, keychainServices(custom, homedir()))
+        : parseSignIn(text);
     if (!signIn) {
       throw new LiveUsageError(`No Claude Code sign-in in ${folder}. Run claude to log in`);
     }

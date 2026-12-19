@@ -592,6 +592,104 @@ test("on macOS the default Claude sign-in comes from the keychain", async () => 
   assert.equal(requests[0]?.headers.authorization, "Bearer kc");
 });
 
+/**
+ * A fake macOS keychain holding one item per service name, with every command it was asked.
+ * A "denied" item is listed like any other, but its secret can't be read.
+ */
+function fakeKeychain(items: Record<string, unknown>) {
+  const list = (service: string) => `security find-generic-password -s ${service}`;
+  return fakeRun(
+    Object.fromEntries(
+      Object.entries(items).flatMap(([service, item]) => [
+        [list(service), `"svce"<blob>="${service}"`],
+        [`${list(service)} -w`, item === "denied" ? null : JSON.stringify(item)],
+      ]),
+    ),
+  );
+}
+
+/** Reads Claude usage on a Mac whose sign-ins are only in the keychain. */
+async function readOnMac(items: Record<string, unknown>, configDir?: string) {
+  const { run, runs } = fakeKeychain(items);
+  const { fetch, requests } = fakeFetch(200, claudeUsage);
+  const { readText } = claudeFiles({});
+  const deps = { fetch, readText, run, homedir: () => "/Users/me", now: () => NOW };
+  const usage = claudeReader({ ...deps, platform: "darwin" })(claudeAccount(configDir), signal);
+  const error = await usage.then(
+    () => null,
+    (reason: Error) => reason,
+  );
+  return { error, runs, sent: requests.map((request) => request.headers.authorization) };
+}
+
+// printf %s "/Users/me/.claude-pro" | shasum -a 256 | cut -c1-8, and so on.
+const PRO_ITEM = "Claude Code-credentials-31e6db56";
+const PRO_SLASH_ITEM = "Claude Code-credentials-e0929423";
+const PRO_TILDE_ITEM = "Claude Code-credentials-46d01ad7";
+
+test("on macOS a custom Claude folder reads the keychain item named after it", async () => {
+  const items = { "Claude Code-credentials": signIn("max"), [PRO_ITEM]: signIn("pro") };
+  const { sent, runs } = await readOnMac(items, "/Users/me/.claude-pro");
+  assert.deepEqual(sent, ["Bearer pro"]);
+  assert.deepEqual(runs, [`security find-generic-password -s ${PRO_ITEM} -w`]);
+});
+
+test("on macOS a Claude folder's keychain item is found however the folder is spelled", async () => {
+  const spellings = [
+    "/Users/me/.claude-pro",
+    "/Users/me/.claude-pro/",
+    "~/.claude-pro",
+    "~/.claude-pro/",
+  ];
+  for (const item of [PRO_ITEM, PRO_SLASH_ITEM]) {
+    for (const folder of spellings) {
+      const { sent } = await readOnMac({ [item]: signIn("pro") }, folder);
+      assert.deepEqual(sent, ["Bearer pro"], `${folder} with ${item}`);
+    }
+  }
+  // Claude Code names the item after the exact text it was given, so that spelling wins.
+  const both = { [PRO_ITEM]: signIn("full"), [PRO_TILDE_ITEM]: signIn("exact") };
+  assert.deepEqual((await readOnMac(both, "~/.claude-pro")).sent, ["Bearer exact"]);
+});
+
+test("on macOS a folder with accents is named by its composed form, as Claude Code does", async () => {
+  const items = { "Claude Code-credentials-223a0b40": signIn("pro") };
+  assert.deepEqual((await readOnMac(items, "/Users/me/re\u0301sume\u0301")).sent, ["Bearer pro"]);
+});
+
+test("on macOS a custom Claude folder never borrows the default folder's sign-in", async () => {
+  const { error, sent } = await readOnMac(
+    { "Claude Code-credentials": signIn("max") },
+    "/Users/me/.claude-pro",
+  );
+  assert.match(String(error), /No Claude Code sign-in in \/Users\/me\/\.claude-pro/);
+  assert.deepEqual(sent, []);
+});
+
+test("on macOS a keychain item that can't be read says to allow it", async () => {
+  for (const [item, folder] of [
+    ["Claude Code-credentials", undefined],
+    [PRO_ITEM, "/Users/me/.claude-pro"],
+  ] as const) {
+    const { error, runs, sent } = await readOnMac({ [item]: "denied" }, folder);
+    assert.equal(error?.name, "LiveUsageError");
+    assert.match(String(error), /keychain/i);
+    assert.ok(error?.message.includes(`"${item}"`), error?.message);
+    assert.deepEqual(sent, []);
+    // The secret is asked for once, so a refusal can't lead to a string of prompts.
+    assert.equal(runs.filter((line) => line.endsWith(" -w")).length, 1);
+  }
+});
+
+test("only macOS looks in the keychain", async () => {
+  const { run, runs } = fakeKeychain({ [PRO_ITEM]: signIn("pro") });
+  const { fetch } = fakeFetch(200, claudeUsage);
+  const { readText } = claudeFiles({});
+  const read = claudeReader({ fetch, readText, run, platform: "linux", now: () => NOW });
+  await assert.rejects(read(claudeAccount("/Users/me/.claude-pro"), signal), /No Claude Code/);
+  assert.deepEqual(runs, []);
+});
+
 test("an expired Claude sign-in is not sent and says how to refresh it", async () => {
   const { readText } = claudeFiles({
     [path.join("p", ".credentials.json")]: signIn("old", NOW - 1),
