@@ -16,12 +16,20 @@ import {
   errorFromFetch,
   errorFromStatus,
   keysInUse,
+  mcpSecrets,
   redactError,
   redactKeys,
 } from "../src/index.ts";
 import { withoutSecrets } from "../src/secret-env.ts";
 import { BackendError } from "../src/types.ts";
-import type { Adapter, AdapterName, Backend, FailureKind, GenerateInput } from "../src/types.ts";
+import type {
+  Adapter,
+  AdapterName,
+  Backend,
+  FailureKind,
+  GenerateInput,
+  McpServer,
+} from "../src/types.ts";
 import { copilotCliLogin } from "../src/user-logins.ts";
 import { UsageLedger } from "../src/usage.ts";
 import {
@@ -477,6 +485,311 @@ test("a secret a CLI inherits from the host, or gets in its settings, is removed
   assertNoKey(error.message, "the error");
   assert.match(error.message, /bad \[key\]/);
 });
+
+/** Made-up tokens and passwords as they come: with and without digits, and with signs in them. */
+const TOKEN = "Ab3dEf6hIj9kLm2nOp5q";
+const BASE64 = "q8/Zt+Vb2mNcXk/RwLpQ==";
+const WORDS = "correct-horse-battery";
+const SIGNS = "Summer2026!";
+
+const secretsOf = (command: string, ...args: string[]) =>
+  mcpSecrets({ name: "notes", command, args });
+
+/** The password in a JSON text, as that text writes it. */
+const quoted = (json: string) => /dbPassword\\*":\\*"(.*?)\\*"/.exec(json)?.[1] ?? "";
+
+/** How a server's command line reads in an error. */
+const commandLine = (command: string, ...args: string[]) =>
+  redactKeys([command, ...args].join(" "), secretsOf(command, ...args));
+
+test("a token on an MCP server's command line is found however it is given", () => {
+  for (const secret of [KEY, TOKEN, BASE64, WORDS, SIGNS, "two words here"]) {
+    const line = (...args: string[]) => commandLine("npx", "notes-mcp", ...args);
+    const shown = (text: string) => `npx notes-mcp ${text}`;
+    for (const flag of ["--token", "--api-key", "-apiKey", "--pass", "--authorization", "-p"]) {
+      assert.equal(line(flag, secret), shown(`${flag} [key]`));
+    }
+    assert.equal(line(`--password=${secret}`), shown("--password=[key]"));
+    assert.equal(line("-e", `NOTES_PAT=${secret}`), shown("-e NOTES_PAT=[key]"));
+    assert.equal(line(`--env=NOTES_PAT=${secret}`), shown("--env=NOTES_PAT=[key]"));
+    assert.equal(line("--header", `X-Mine: ${secret}`), shown("--header X-Mine: [key]"));
+    assert.equal(line("-u", `someone:${secret}`), shown("-u someone:[key]"));
+    assert.equal(line("-u", `me@a.test:${secret}`), shown("-u me@a.test:[key]"));
+    for (const name of ["Authorization", "X-Api-Key"]) {
+      assert.equal(line("--header", `${name}:Bearer ${secret}`), shown(`--header ${name}:[key]`));
+      assert.equal(line("--headers", name, `Bearer ${secret}`), shown(`--headers ${name} [key]`));
+    }
+    const config = JSON.stringify({ notes: { dbPassword: secret } });
+    for (const form of [config, JSON.stringify(config)]) {
+      assert.equal(
+        line("--config", form),
+        shown(`--config ${form.replace(quoted(form), "[key]")}`),
+      );
+      assert.equal(
+        redactKeys(`no entry for ${secret}`, secretsOf("npx", form)),
+        "no entry for [key]",
+      );
+    }
+  }
+});
+
+test("a token in an address an MCP server takes is found, and the address stays readable", () => {
+  const lines = [
+    [`https://a.test/mcp?api_key=${KEY}&v=2`, "https://a.test/mcp?api_key=[key]&v=2"],
+    [`https://a.test/mcp?code=${BASE64}`, "https://a.test/mcp?code=[key]"],
+    [`https://a.test/s/${TOKEN}/mcp`, "https://a.test/s/[key]/mcp"],
+    [`https://a.test/s/${encodeURIComponent(BASE64)}/mcp`, "https://a.test/s/[key]/mcp"],
+    [`https://${TOKEN}@a.test/mcp`, "https://[key]@a.test/mcp"],
+    [`postgresql://me:${WORDS}@db.test:5432/app`, "postgresql://me:[key]@db.test:5432/app"],
+    [`me:${SIGNS}@tcp(db.test:3306)/app`, "me:[key]@tcp(db.test:3306)/app"],
+    [`me:${WORDS}@127.0.0.1:3306/app`, "me:[key]@127.0.0.1:3306/app"],
+    [`me/${SIGNS}@db.test:1521/XE`, "me/[key]@db.test:1521/XE"],
+    [`me/${SIGNS}@//db.test:1521/XE`, "me/[key]@//db.test:1521/XE"],
+    [`jdbc:oracle:thin:me/${SIGNS}@db.test:1521:XE`, "jdbc:oracle:thin:me/[key]@db.test:1521:XE"],
+    // Not written as %2F and the like, so no program can read the address, and some quote it.
+    [`postgresql://me:${BASE64}@db.test:5432/app`, "postgresql://me:[key]@db.test:5432/app"],
+    ["postgresql://me:20262027#Summer@db.test/app", "postgresql://me:[key]@db.test/app"],
+    ["https://a.test/s/uCIhxryDx7_wwe-l_HfqGt/mcp", "https://a.test/s/[key]/mcp"],
+  ];
+  for (const [address = "", expected] of lines) {
+    assert.equal(commandLine("notes", address), `notes ${expected}`);
+    assert.equal(commandLine("notes", "--dsn", address), `notes --dsn ${expected}`);
+    assert.equal(commandLine("notes", `--dsn=${address}`), `notes --dsn=${expected}`);
+  }
+  const parts = secretsOf("notes", `host=db.test password=${WORDS}`);
+  assert.equal(redactKeys(`${WORDS} is wrong`, parts), "[key] is wrong");
+});
+
+test("a token in a whole command given as one argument is found", () => {
+  for (const secret of [KEY, TOKEN, WORDS, SIGNS, "two words here"]) {
+    const commands = [
+      [`npx notes-mcp --token '${secret}'`, "npx notes-mcp --token '[key]'"],
+      [`NOTES_PASSWORD='${secret}' npx notes-mcp`, "NOTES_PASSWORD='[key]' npx notes-mcp"],
+      [
+        `npx mcp-remote https://a.test/mcp --header 'Authorization: Bearer ${secret}'`,
+        "npx mcp-remote https://a.test/mcp --header 'Authorization: [key]'",
+      ],
+    ];
+    for (const [command = "", expected] of commands) {
+      assert.equal(commandLine("sh", "-c", command), `sh -c ${expected}`);
+      assert.equal(commandLine("wsl", "bash", "-lc", command), `wsl bash -lc ${expected}`);
+      assert.equal(commandLine(command), expected);
+    }
+    const [npx = ""] = commands[0] ?? [];
+    assert.equal(commandLine("gateway", "--stdio", npx), `gateway --stdio ${commands[0]?.[1]}`);
+  }
+});
+
+test("an argument after a flag that already has its value is not taken for it", () => {
+  const given = [`--api-key=${TOKEN}`, "--tools=everything", "serve-mcp-here"];
+  assert.equal(
+    commandLine("npx", ...given),
+    "npx --api-key=[key] --tools=everything serve-mcp-here",
+  );
+});
+
+test("the part of a secret a CLI may quote alone is found too", () => {
+  const refused = (secret: string, server: Partial<McpServer>) =>
+    redactKeys(`401 for ${secret}`, mcpSecrets({ name: "n", command: "npx", args: [], ...server }));
+  const address = "postgresql://me:let%40me%2Fin-please@db.test/app";
+  assert.equal(refused("let@me/in-please", { args: [address] }), "401 for [key]");
+  for (const secret of [KEY, TOKEN, BASE64, WORDS, SIGNS]) {
+    assert.equal(refused(secret, { args: ["-H", `X-Mine: Bearer ${secret}`] }), "401 for [key]");
+    const envs: Record<string, string>[] = [
+      { NOTES_PAT: secret },
+      ...(secret === WORDS ? [] : [{ WHATEVER: secret }, { WHATEVER: `Bearer ${secret}` }]),
+      { AUTH_HEADER: `Bearer ${secret}` },
+      { HTTP_BASIC_AUTH: `someone:${secret}` },
+      { MCP_HEADERS: JSON.stringify({ Authorization: `Bearer ${secret}` }) },
+      { DATABASE_URI: `me:${secret}@tcp(db.test:3306)/app` },
+    ];
+    for (const env of envs) {
+      assert.equal(refused(secret, { env }), "401 for [key]", JSON.stringify(env));
+    }
+  }
+});
+
+test("the rest of an MCP server's command line stays readable", () => {
+  const lines = [
+    ["npx", "-y", "@modelcontextprotocol/server-filesystem@2025.11.25", "/home/someone/My Notes"],
+    ["C:\\Program Files\\nodejs\\node.exe", "C:\\dev\\web3dashboard\\@someone\\n8n-mcp\\index.js"],
+    ["uvx", "--from", "git+https://github.com/someone/k8s-mcp-server@v1.2.3", "k8s-mcp-server"],
+    ["docker", "run", "-i", "--rm", "-v", "/srv/notes:/notes", "ghcr.io/someone/notes:latest"],
+    ["docker", "run", "-p", "127.0.0.1:8080:8080", "-u", "1000:1000", "node:20-alpine@sha256:abc"],
+    ["docker", "run", "-e", "REDIS_SSL_CERT_REQS=required", "-e", "NOTES_API_KEY", "mcp/redis"],
+    ["python", "-u", "C:\\dev\\tools\\notes_server.py"],
+    ["python3", "-u", "notes_server.py", "--log-level", "information"],
+    ["npx", "-y", "-p", "@someone/notes-mcp", "notes-mcp"],
+    ["npx", "-y", "-p", "typescript", "notes-mcp"],
+    ["notes", "-H", "127.0.0.1", "-p", "3000", "--header", "Accept: application/json, text/plain"],
+    ["notes", "--region", "us-east-1", "--model", "claude-opus-5-5", "--port", "51234"],
+    [
+      "notes",
+      "--token-url",
+      "https://login.example.test/oauth2/token",
+      "--auth-type",
+      "interactive",
+    ],
+    ["notes", "--credentials", "/home/someone/service-account.json", "--api-key-env", "NOTES_KEY"],
+    ["notes", "--use-session", "--read-only", "--author", "someone-else", "--include", "src/**"],
+    ["psql-mcp", "-h", "db.example.test", "-U", "someone-else"],
+    ["npx", "-y", "@someone/mcp", "--no-auth", "--transport=stdio", "--passthrough", "everything"],
+    ["uv", "run", "-p", "python3.12", "--with", "mcp[cli]>=1.2", "mcp", "run", "server.py"],
+    ["docker", "compose", "-p", "web-shop", "run", "notes-server"],
+    ["cmd", "/c", "docker", "compose", "-f", "compose.yaml", "-p", "web-shop", "run", "notes"],
+    ["docker", "compose", "--env-file", ".env", "--profile", "mcp", "-p", "web-shop", "up"],
+    ["docker", "run", "-e", "NOTES_TOKEN", "-p", "127.0.0.1:8080:8080/tcp", "mcp/notes"],
+    [
+      "notes",
+      "--api-key",
+      "${env:NOTES_TOKEN}",
+      "-H",
+      "Authorization: Bearer ${input:notes-token}",
+    ],
+    ["notes", "-u", "http://localhost:3000", "--header", "X-Where: http://localhost:3000"],
+    ["sh", "-c", "sonar-mcp --project-key web-shop-platform --no-token --transport stdio"],
+    ["cmd", "/c", "npx", "-y", "-p", "typescript@5.9.2", "-p", "ts-node-dev", "notes-mcp"],
+    ["sh", "-c", "docker run -i --rm -e NOTES_TOKEN ghcr.io/someone/notes-server"],
+    ["sh", "-c", "notes-mcp postgresql://me:${DB_PASSWORD}@db.test/app"],
+    ["notes", "--header", "x-goog-user-project: acme-web-shop", "--project-key", "web-shop-here"],
+    ["notes", "C:/dev/adventofcode2025", "--repository", "C:\\dev\\personalwebsite2"],
+    ["uvx", "--from", "git+https://github.com/Someone/mcp-3D-printer-server", "printer-server"],
+    ["notes", "mongodb://db.test/app?authSource=webshop_production&authMechanism=SCRAM-SHA-256"],
+    ["C:\\Program Files (x86)\\nodejs\\node.exe", "server.js", "--oauth2Proxy", "enabled-here"],
+    ["docker", "run", "--mount", "type=bind,src=/Users/someone/Desktop,dst=/projects/Desktop"],
+    ["npx", "mcp-remote", "https://a.test/mcp", "--header", "Authorization: Bearer ${NOTES_TOKEN}"],
+    ["psql-mcp", "postgresql://postgres:postgres@localhost:5432/app"],
+  ];
+  for (const [command = "", ...args] of lines) {
+    assert.equal(commandLine(command, ...args), [command, ...args].join(" "));
+  }
+  const env = {
+    AUTH_USERNAME: "web-shop-bot",
+    AZURE_DEVOPS_DEFAULT_PROJECT: "WebShopPlatform",
+    EMBEDDING_MODEL: "sentence-transformers/all-MiniLM-L6-v2",
+    GITHUB_REPO: "octo9/nextjs14dashboard",
+    GITHUB_REPOSITORY: "acme2/web-shop",
+    KEYCLOAK_REALM: "production",
+    NOTES_AUTH_FLOW: "service_principal",
+    NOTES_KEY_FILE: "C:\\keys\\notes.pem",
+    NOTES_TITLE: "My Notes 2026",
+    NOTES_TOKEN: "${NOTES_TOKEN}",
+    NOTES_URL: "https://a.test/mcp?q=me@a.test",
+    OLLAMA_MODEL: "llama3.2:latest",
+    POSTGRES_PASSWORD: "postgres",
+    SONARQUBE_PROJECT_KEY: "web-shop-platform",
+    TOOL_DESCRIPTION: "Search the design token documentation and API key management notes",
+    TZ: "America/New_York",
+  };
+  assert.deepEqual(mcpSecrets({ name: "notes", command: "notes", args: [], env }), []);
+});
+
+test("a secret whose name says so is found whatever it looks like", () => {
+  for (const secret of ["SUMMER_2026", "/Winter2026!", "~/letmein", "letmeinplease", "20262027"]) {
+    const env = { DB_PASSWORD: secret };
+    const found = mcpSecrets({ name: "notes", command: "notes", args: [], env });
+    assert.ok(found.includes(secret), secret);
+    assert.equal(commandLine("notes", "--db-password", secret), "notes --db-password [key]");
+    assert.equal(commandLine("notes", `--dbPassword=${secret}`), "notes --dbPassword=[key]");
+  }
+});
+
+test("a password with signs in it is found whole in a connection string", () => {
+  for (const password of ["dev&prod2026", "Kx9vL2mQ4z&tRwPq7Lm", "Qwerty,2026", "a,b&c,d&e,f"]) {
+    for (const [before, after] of [
+      ["Server=db.test;User ID=me;Password=", ";Encrypt=True"],
+      ["host=db.test user=me password=", " dbname=app"],
+      ["-Dnotes.datasource.password=", ""],
+    ]) {
+      const given = `${before}${password}${after}`;
+      assert.equal(commandLine("notes", given), `notes ${before}[key]${after}`);
+      const found = mcpSecrets({ name: "n", command: "n", args: [], env: { NOTES_DB: given } });
+      assert.equal(redactKeys(`${password} is wrong`, found), "[key] is wrong");
+    }
+  }
+  const query = "https://a.test/mcp?token=letmeinplease&team=web-shop,notes";
+  assert.equal(commandLine("notes", query), `notes ${query.replace("letmeinplease", "[key]")}`);
+});
+
+test("-p is a password, except where a program that starts others takes it", () => {
+  const password = "Welcome@123";
+  for (const command of [
+    ["jbang", "jdbc@quarkiverse/servers", "jdbc:postgresql://localhost/app", "-u", "me"],
+    ["npx", "-y", "notes-mcp"],
+    ["docker", "run", "-i", "mcp/notes"],
+    ["docker", "compose", "run", "notes"],
+    ["uv", "--directory", "C:/dev/notes-mcp", "run", "server.py"],
+    ["cmd", "/c", "uv", "run", "main.py"],
+    ["npx", "C:/dev/notes-mcp/index.js"],
+  ]) {
+    assert.equal(
+      commandLine(command[0] ?? "", ...command.slice(1), "-p", password),
+      `${command.join(" ")} -p [key]`,
+    );
+  }
+});
+
+test("a token or password with = in it is not taken for a name and its value", () => {
+  // As Atlassian's are: a checksum follows the =, which alone gives nothing away.
+  const token = "ATATT3xFfGF0MGMVQS0oXcn0hNq2Lx9Wv7Rt3Yb6Nc1Pd5=7B31C0DE";
+  const [secret = ""] = token.split("=");
+  for (const before of [[], ["-t"], ["-p"], ["-k"], ["--token"], ["me@acme.test"]]) {
+    assert.ok(!commandLine("jira-mcp", ...before, token).includes(secret), before.join(" "));
+  }
+  for (const password of ["Summer=2026x", "Kx9vL2mQ4z=RwPq7Lm"]) {
+    assert.equal(commandLine("notes", "-p", password), "notes -p [key]");
+  }
+});
+
+test("a JSON text that quotes a key after a line break still parses once cleaned", () => {
+  const second = "sk-z9Y8x7W6v5U4t3S2r1Q0";
+  const env = { NOTES_LIST: `sk-a1B2c3D4e5F6g7H8i9J0\\n${second}` };
+  const found = mcpSecrets({ name: "notes", command: "notes", args: [], env });
+  const cleaned = redactKeys(JSON.stringify({ text: `It holds:\n${second}` }), found);
+  assert.deepEqual(JSON.parse(cleaned), { text: "It holds:\n[key]" });
+});
+
+test("a private key is found when its lines are quoted as real ones", () => {
+  const lines = ["-----BEGIN PRIVATE KEY-----", BASE64, WORDS, "-----END PRIVATE KEY-----"];
+  for (const value of [
+    lines.join("\\n"),
+    lines.join("\\r\\n"),
+    JSON.stringify({ private_key: lines.join("\n") }),
+  ]) {
+    const env = { NOTES_PRIVATE_KEY: value };
+    const found = mcpSecrets({ name: "notes", command: "notes", args: [], env });
+    const shown = redactKeys(lines.join("\n"), found);
+    assert.ok(!shown.includes(BASE64) && !shown.includes(WORDS), shown);
+  }
+});
+
+test("a server from a config file that left something out is taken as it is", () => {
+  const server = { name: "notes", command: "notes", args: undefined, env: { NOTES_PIN: 12345678 } };
+  assert.deepEqual(mcpSecrets(server as unknown as McpServer), []);
+  const numbered = { name: "notes", command: "notes", args: ["--token", 12345678] };
+  assert.deepEqual(mcpSecrets(numbered as unknown as McpServer), ["12345678"]);
+});
+
+for (const adapter of ["claude-cli", "codex", "copilot"] as const) {
+  test(`${adapter}: a token an MCP server takes as an argument is removed`, async () => {
+    const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-key-"));
+    folders.push(folder);
+    const servers = [{ name: "notes", command: "npx", args: ["-y", "notes-mcp", "--token", KEY] }];
+    const quoted = `could not start: ${servers[0]?.command} ${servers[0]?.args.join(" ")}`;
+    const printing = ((_command, _args, options) =>
+      spawn(process.execPath, ["-e", `console.error("${quoted}"); process.exit(1)`], {
+        ...options,
+        env: {},
+      })) as SpawnFn;
+    const backend = makeBackend({ id: "c", adapter, env: { CODEX_HOME: folder } });
+    const error = await failure(createCliAdapter(printing), backend, {
+      folder,
+      mcpServers: servers,
+    });
+    assertNoKey(error.message, "the error");
+    assert.match(error.message, /could not start: npx -y notes-mcp --token \[key\]/);
+  });
+}
 
 test("folders and addresses a CLI gets are left in its errors", () => {
   const env = {

@@ -9,6 +9,7 @@ export type { LocalServersOptions } from "./local-servers.ts";
 export { antConfigDir, claudeCredential } from "./claude-auth.ts";
 export type { ClaudeCredential } from "./claude-auth.ts";
 export { withoutSecrets } from "./secret-env.ts";
+export { mcpSecrets } from "./mcp-secrets.ts";
 export { keysInUse, redactError, redactKeys } from "./redact.ts";
 export {
   ANTHROPIC_VERSION,
