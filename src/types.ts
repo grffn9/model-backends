@@ -104,6 +104,15 @@ export interface Attachment {
   data: string;
 }
 
+/** An MCP server started over stdio. */
+export interface McpServer {
+  name: string;
+  command: string;
+  args: string[];
+  /** Its own variables. They can be secrets, so they never go on a command line. */
+  env?: Record<string, string>;
+}
+
 export interface GenerateInput {
   messages: ChatMessage[];
   attachments: Attachment[];
@@ -125,6 +134,13 @@ export interface GenerateInput {
    * Copilot runs without its built-in MCP servers, and Codex uses cached web search, not live.
    */
   unattended?: boolean;
+  /**
+   * Agent runs only: MCP servers to give the agent on top of those its CLI loads itself, without
+   * writing to the folder or the CLI's own settings. Claude Code and Copilot use these over their
+   * own of the same name. Codex keeps its own, and gets no server whose variables or arguments it
+   * can't be passed safely (see codexServers). Antigravity can't take any. Chats never get one.
+   */
+  mcpServers?: McpServer[];
   /** Sent as the system prompt; CLIs, which take none, get it ahead of the prompt. */
   instructions?: string;
   /**

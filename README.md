@@ -84,6 +84,19 @@ for await (const event of runWithFallback({
 
 The Claude, Gemini and OpenAI-compatible adapters send attachments with the prompt. Of the CLIs, only Codex takes any: PNG, JPEG, GIF and WebP images, each written to the sandbox folder for `codex exec --image` and deleted when the run ends. A CLI given anything else fails as `unavailable` before it starts, so `runWithFallback` moves on to the next backend.
 
+## MCP servers
+
+Pass `mcpServers` with `folder` to give an agent run stdio MCP servers besides the ones its CLI loads itself. Nothing is written to the folder or to the CLI's settings, a server's `env` values never go on a command line, and the secrets this package keeps from CLIs, or signs them in with, don't reach the servers. Chats never get any.
+
+| CLI         | How it gets them                                                                                                                                                                                                                                                                                                                                              |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | `--mcp-config` with a temp file only you can read, removed when the run ends. `unattended` keeps `--strict-mcp-config`, so it loads these and the folder's `.mcp.json`.                                                                                                                                                                                       |
+| Copilot     | `--additional-mcp-config` with the same kind of file.                                                                                                                                                                                                                                                                                                         |
+| Codex       | `-c mcp_servers.…` settings, with the variables in Codex's own environment and only their names in the settings. A server is left out when Codex's config already has one of that name, when a variable would change Codex itself (such as `OPENAI_…`, `NODE_…` or a proxy) or clashes with one already set, or when Windows can't pass its arguments safely. |
+| Antigravity | Not supported: it reads servers only from its own settings and plugins. Add them with `agy mcp add`.                                                                                                                                                                                                                                                          |
+
+In Claude Code and Copilot these win over a server of the same name set up there; in Codex its own one stays. Claude Code and Copilot also fill in `${NAME}` in a server's settings from their environment, and Copilot `$NAME` too.
+
 ## Token usage
 
 Every adapter yields a `usage` event with the tokens its provider reported: `inputTokens` (cache reads and writes included) and `outputTokens` (reasoning included), plus `cachedInputTokens`, `cacheWriteTokens`, `reasoningTokens`, `costUsd` and Copilot AI `credits` where the provider gives them. A call with no `usage` event reported nothing, so any count for it is a guess.
