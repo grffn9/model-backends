@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { withoutSecrets } from "../secret-env.ts";
 import type { Backend, McpServer } from "../types.ts";
+import { writePrivateJson } from "./private-file.ts";
 
 /** MCP servers in the form one CLI takes them, for one agent run (see prepareMcp). */
 export interface McpInvocation {
@@ -21,24 +22,9 @@ export interface PreparedMcp extends McpInvocation {
 
 const NOTHING: PreparedMcp = { remove: () => {} };
 
-/** Config folders in use, so an app that exits mid-run still leaves none behind. */
-const inUse = new Set<string>();
-let removesOnExit = false;
-
-function removeFolder(folder: string): void {
-  try {
-    // A CLI being stopped can hold the file for a moment on Windows.
-    rmSync(folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-    inUse.delete(folder);
-  } catch {
-    // Tried again when the app exits.
-  }
-}
-
 /**
  * Writes the servers to a config file only this user can read, since their variables can be
- * secrets. It sits in a new folder of its own under the temp folder, which is shared on Linux, so
- * no one else can put another file in its place.
+ * secrets.
  */
 function writeConfig(servers: McpServer[], blank: Record<string, string>): PreparedMcp {
   const mcpServers = Object.fromEntries(
@@ -47,23 +33,8 @@ function writeConfig(servers: McpServer[], blank: Record<string, string>): Prepa
       { type: "stdio", command, args, env: { ...blank, ...env } },
     ]),
   );
-  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-mcp-"));
-  inUse.add(folder);
-  if (!removesOnExit) {
-    removesOnExit = true;
-    process.once("exit", () => {
-      for (const left of inUse) removeFolder(left);
-    });
-  }
-  const remove = () => removeFolder(folder);
-  const configFile = path.join(folder, "mcp.json");
-  try {
-    writeFileSync(configFile, JSON.stringify({ mcpServers }), { mode: 0o600, flag: "wx" });
-  } catch (error) {
-    remove();
-    throw error;
-  }
-  return { configFile, remove };
+  const { file, remove } = writePrivateJson("mcp", { mcpServers });
+  return { configFile: file, remove };
 }
 
 /**
