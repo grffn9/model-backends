@@ -36,7 +36,7 @@ const PATH =
 /** Where a variable's value will go, as in `Bearer ${NOTES_TOKEN}`. */
 const PLACEHOLDER = /^(?:\w+\s+)?\$(?:\{[^}]*\}|[A-Z_][A-Z\d_]*)$/;
 /** Ports, and a host or address with them, as in `8080:8080` and `127.0.0.1:3000`. */
-const NETWORK = /^(?:[\w.-]+:)?\d{1,5}(?:[.:]\d{1,5})*$/;
+const NETWORK = /^(?:[\w.-]+:)?\d{1,5}(?:[.:]\d{1,5})*(?:\/(?:tcp|udp))?$/;
 /** What databases are first set up with: no secret, and words that other text needs. */
 const DEFAULT_PASSWORD = /^(?:changeme|minioadmin|password|postgres(?:ql)?)$/i;
 
@@ -47,9 +47,9 @@ const DEFAULT_PASSWORD = /^(?:changeme|minioadmin|password|postgres(?:ql)?)$/i;
  */
 const PAIR =
   /(?<![\w-])(?=([\w-]+)(?:\\*["'])?\s*[=:]\s*(?!\/\/)(?:(\\*["'])(.{1,4096}?)\2|((?:[\w-]*(?:basic|bearer|key|token)\s+)?(?:[^\s"'&;,]|[&,](?=[^\s"'&;,])(?![\w.-]+[=:])){1,4096})))/gis;
-/** The token in a header's value, as in `Bearer abc`, or after a flag, but not in a sentence. */
+/** The token in a header's value, as in `Bearer abc`, but not a word in a sentence. */
 const AFTER_SCHEME =
-  /(?:(?:^|["':=]\s*)[\w-]*(?:basic|bearer|key|token)|\s(?:bearer|--?[\w-]*(?:key|token)))\s+([^\s"',;]+)/gi;
+  /(?:(?:^|["':=]\s*)[\w-]*(?:basic|bearer|key|token)|\sbearer)\s+([^\s"',;]+)/gi;
 /** `NAME=value`, and not the end of a token such as `YWJj==`. */
 const ASSIGNED = /^(-{0,2}[\w-]+)=([^=][^]*)$/;
 
@@ -83,7 +83,8 @@ function looksRandom(word: string): boolean {
 }
 const randomPieces = (text: string) =>
   text
-    .split(/[^\w.-]+/)
+    // A \n written out, as between a key's lines, isn't part of what follows it.
+    .split(/\\[nrt]|[^\w.-]+/)
     .filter((piece) => UUID.test(piece) || piece.split(/[-._]/).some(looksRandom));
 
 const isPlace = (value: string) =>
@@ -99,9 +100,9 @@ function decoded(value: string): string {
 
 /** A value that its name says is a secret, unless it only says where one is. */
 function secretIn(value: string): string[] {
-  if (isPlace(value) || /^[a-z][a-z\d+.-]*:\/\//i.test(value)) return [];
+  if (PLACEHOLDER.test(value) || isPlace(value) || /^[a-z][a-z\d+.-]*:\/\//i.test(value)) return [];
   // Parts that may be quoted alone: a password after its user, and the lines of a private key.
-  return [value, decoded(value), value.replace(/^[^\s:/]*[:/]/, ""), ...value.split("\\n")];
+  return [value, decoded(value), value.replace(/^[^\s:/]*[:/]/, ""), ...value.split(/(?:\\r)?\\n/)];
 }
 
 /** The password and tokens in an address. Its other parts stay readable. */
@@ -138,19 +139,20 @@ function secretsWithin(text: string): string[] {
 
 /** Everything that may be secret in a value given for `name`: a flag, a variable or nothing. */
 function secretsInValue(name: string, value: string): string[] {
-  // `--env=NOTES_KEY=abc` is NOTES_KEY's value.
+  const isShort = name === "-p" || name === "-k";
+  // `--env=NOTES_KEY=abc` is NOTES_KEY's value, but some tokens have an = in them too.
   let inner = ASSIGNED.exec(value);
-  while (inner && !isSecretName(name)) {
+  while (inner && !isShort && !isSecretName(name) && !randomPieces(inner[1] ?? "").length) {
     [, name = "", value = ""] = inner;
     inner = ASSIGNED.exec(value);
   }
   let isSecret = isSecretName(name);
-  const [, label = "", rest = ""] = /^([\w-]+):\s*([^]+)$/.exec(value) ?? [];
+  const [, label = "", rest = ""] = /^([\w.+@-]+):(?!\/\/)\s*([^]+)$/.exec(value) ?? [];
   if (rest && (HEADER_FLAG.test(name) || USER_FLAG.test(name))) {
     // The header's name, or the user's, stays readable. A host or a script can stand here too.
     isSecret = !HARMLESS_HEADER.test(label) && !NETWORK.test(value) && !isPlace(value);
     if (isSecret) value = rest;
-  } else if (name === "-p" || name === "-k") {
+  } else if (isShort) {
     isSecret = !NETWORK.test(value);
   }
   if (!isSecret && /\s--?[a-z]/i.test(value)) return secretsInCommand(value);
@@ -161,17 +163,19 @@ function secretsInValue(name: string, value: string): string[] {
 /** Whether a -p after these words is a starting program's own, and not the started server's. */
 function isStarters(words: string[]): boolean {
   const program = words.findLastIndex((word) => STARTS_OTHERS.test(word));
-  return (
-    program !== -1 &&
-    words
-      .slice(program + 1)
-      .every(
-        (word, index, own) =>
-          /^(?:-.*|compose|run|tool)$/.test(word) ||
-          isPlace(word) ||
-          /^(?:-p|--from|--with)$/.test(own[index - 1] ?? ""),
-      )
-  );
+  if (program === -1) return false;
+  const given = words.slice(program + 1);
+  const compose = given.indexOf("compose");
+  if (compose !== -1) return !given.slice(compose).some((word) => /^(?:exec|run)$/.test(word));
+  return given.every((word, index) => {
+    const before = given[index - 1] ?? "";
+    return (
+      /^(?:-.*|run|tool)$/.test(word) ||
+      /^(?:-p|--from|--with)$/.test(before) ||
+      // A flag's folder or file, and not the script to run.
+      (before.startsWith("-") && isPlace(word))
+    );
+  });
 }
 
 function secretsInArgs(command: string, args: string[]): string[] {

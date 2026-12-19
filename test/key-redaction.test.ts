@@ -514,6 +514,7 @@ test("a token on an MCP server's command line is found however it is given", () 
     assert.equal(line(`--env=NOTES_PAT=${secret}`), shown("--env=NOTES_PAT=[key]"));
     assert.equal(line("--header", `X-Mine: ${secret}`), shown("--header X-Mine: [key]"));
     assert.equal(line("-u", `someone:${secret}`), shown("-u someone:[key]"));
+    assert.equal(line("-u", `me@a.test:${secret}`), shown("-u me@a.test:[key]"));
     for (const name of ["Authorization", "X-Api-Key"]) {
       assert.equal(line("--header", `${name}:Bearer ${secret}`), shown(`--header ${name}:[key]`));
       assert.equal(line("--headers", name, `Bearer ${secret}`), shown(`--headers ${name} [key]`));
@@ -636,6 +637,17 @@ test("the rest of an MCP server's command line stays readable", () => {
     ["uv", "run", "-p", "python3.12", "--with", "mcp[cli]>=1.2", "mcp", "run", "server.py"],
     ["docker", "compose", "-p", "web-shop", "run", "notes-server"],
     ["cmd", "/c", "docker", "compose", "-f", "compose.yaml", "-p", "web-shop", "run", "notes"],
+    ["docker", "compose", "--env-file", ".env", "--profile", "mcp", "-p", "web-shop", "up"],
+    ["docker", "run", "-e", "NOTES_TOKEN", "-p", "127.0.0.1:8080:8080/tcp", "mcp/notes"],
+    [
+      "notes",
+      "--api-key",
+      "${env:NOTES_TOKEN}",
+      "-H",
+      "Authorization: Bearer ${input:notes-token}",
+    ],
+    ["notes", "-u", "http://localhost:3000", "--header", "X-Where: http://localhost:3000"],
+    ["sh", "-c", "sonar-mcp --project-key web-shop-platform --no-token --transport stdio"],
     ["cmd", "/c", "npx", "-y", "-p", "typescript@5.9.2", "-p", "ts-node-dev", "notes-mcp"],
     ["sh", "-c", "docker run -i --rm -e NOTES_TOKEN ghcr.io/someone/notes-server"],
     ["sh", "-c", "notes-mcp postgresql://me:${DB_PASSWORD}@db.test/app"],
@@ -705,6 +717,10 @@ test("-p is a password, except where a program that starts others takes it", () 
     ["jbang", "jdbc@quarkiverse/servers", "jdbc:postgresql://localhost/app", "-u", "me"],
     ["npx", "-y", "notes-mcp"],
     ["docker", "run", "-i", "mcp/notes"],
+    ["docker", "compose", "run", "notes"],
+    ["uv", "--directory", "C:/dev/notes-mcp", "run", "server.py"],
+    ["cmd", "/c", "uv", "run", "main.py"],
+    ["npx", "C:/dev/notes-mcp/index.js"],
   ]) {
     assert.equal(
       commandLine(command[0] ?? "", ...command.slice(1), "-p", password),
@@ -713,9 +729,33 @@ test("-p is a password, except where a program that starts others takes it", () 
   }
 });
 
+test("a token or password with = in it is not taken for a name and its value", () => {
+  // As Atlassian's are: a checksum follows the =, which alone gives nothing away.
+  const token = "ATATT3xFfGF0MGMVQS0oXcn0hNq2Lx9Wv7Rt3Yb6Nc1Pd5=7B31C0DE";
+  const [secret = ""] = token.split("=");
+  for (const before of [[], ["-t"], ["-p"], ["-k"], ["--token"], ["me@acme.test"]]) {
+    assert.ok(!commandLine("jira-mcp", ...before, token).includes(secret), before.join(" "));
+  }
+  for (const password of ["Summer=2026x", "Kx9vL2mQ4z=RwPq7Lm"]) {
+    assert.equal(commandLine("notes", "-p", password), "notes -p [key]");
+  }
+});
+
+test("a JSON text that quotes a key after a line break still parses once cleaned", () => {
+  const second = "sk-z9Y8x7W6v5U4t3S2r1Q0";
+  const env = { NOTES_LIST: `sk-a1B2c3D4e5F6g7H8i9J0\\n${second}` };
+  const found = mcpSecrets({ name: "notes", command: "notes", args: [], env });
+  const cleaned = redactKeys(JSON.stringify({ text: `It holds:\n${second}` }), found);
+  assert.deepEqual(JSON.parse(cleaned), { text: "It holds:\n[key]" });
+});
+
 test("a private key is found when its lines are quoted as real ones", () => {
   const lines = ["-----BEGIN PRIVATE KEY-----", BASE64, WORDS, "-----END PRIVATE KEY-----"];
-  for (const value of [lines.join("\\n"), JSON.stringify({ private_key: lines.join("\n") })]) {
+  for (const value of [
+    lines.join("\\n"),
+    lines.join("\\r\\n"),
+    JSON.stringify({ private_key: lines.join("\n") }),
+  ]) {
     const env = { NOTES_PRIVATE_KEY: value };
     const found = mcpSecrets({ name: "notes", command: "notes", args: [], env });
     const shown = redactKeys(lines.join("\n"), found);
