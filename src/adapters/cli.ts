@@ -8,6 +8,8 @@ import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
 import { keysInUse, redactKeys } from "../redact.ts";
 import { withoutSecrets } from "../secret-env.ts";
+import { prepareMcp } from "./cli-mcp.ts";
+import type { McpInvocation, PreparedMcp } from "./cli-mcp.ts";
 import { AgentStream, parseCopilotUsage, usageSince } from "./agent-stream.ts";
 import type { StreamEvent } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
@@ -185,6 +187,9 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * print it (see agent-stream.ts).
  *
  * `images` are the paths of image files to attach. Only Codex takes them.
+ *
+ * `mcp` is what prepareMcp made of the servers an agent gets besides its CLI's own. Claude Code
+ * and Copilot take a config file and Codex takes settings; a chat ignores it.
  */
 export function buildInvocation(
   backend: Backend,
@@ -195,6 +200,7 @@ export function buildInvocation(
   session?: GenerateInput["session"],
   usageFile?: string,
   images: string[] = [],
+  mcp: McpInvocation = {},
 ): {
   args: string[];
   stdin?: string;
@@ -207,6 +213,7 @@ export function buildInvocation(
   const lean = agent && unattended ? unattended : null;
   const kept = agent ? session : undefined;
   const resume = kept?.id;
+  const mcpFile = agent ? mcp.configFile : undefined;
   /** The id a CLI that takes one is started or carried on under. */
   const named = kept ? (resume ?? randomUUID()) : undefined;
   switch (backend.adapter) {
@@ -220,6 +227,7 @@ export function buildInvocation(
             : ["--no-custom-instructions", "--disable-builtin-mcps", "--available-tools="]),
           // A run no one reads skips the built-in servers, whose tools ride along on every call.
           ...(lean ? ["--disable-builtin-mcps"] : []),
+          ...(mcpFile ? ["--additional-mcp-config", `@${mcpFile}`] : []),
           "--model",
           model,
           ...effortArgs("--reasoning-effort"),
@@ -230,7 +238,8 @@ export function buildInvocation(
         json: agent,
         ...(named ? { sessionId: named } : {}),
       };
-    case "claude-cli":
+    case "claude-cli": {
+      const mcpFiles = [lean?.mcpConfig, mcpFile].filter((file) => file !== undefined);
       return {
         args: [
           "-p",
@@ -253,9 +262,10 @@ export function buildInvocation(
                 "--settings",
                 CLAUDE_DEFAULT_STYLE,
                 "--strict-mcp-config",
-                ...(lean.mcpConfig ? ["--mcp-config", lean.mcpConfig] : []),
               ]
             : []),
+          // Of two servers with one name, the last file's is used.
+          ...(mcpFiles.length ? ["--mcp-config", ...mcpFiles] : []),
           // Unless the session is kept, keeps these runs out of the user's own session list.
           ...(!named
             ? ["--no-session-persistence"]
@@ -268,6 +278,7 @@ export function buildInvocation(
         ...(agent ? { env: CLAUDE_AGENT_ENV } : {}),
         ...(named ? { sessionId: named } : {}),
       };
+    }
     case "codex":
       // -c values that aren't valid TOML are read as plain strings, so no quotes are needed.
       // `exec resume` takes the run's options as its own, all but --color, which stays exec's.
@@ -290,6 +301,7 @@ export function buildInvocation(
               ]),
           // Without a sandbox, search defaults to live pages: slower, and open to injection.
           ...(lean ? ["-c", "web_search=cached"] : []),
+          ...(agent ? (mcp.settings ?? []) : []).flatMap((setting) => ["-c", setting]),
           // Standard speed: some models default to Fast, which spends credits twice as fast.
           "-c",
           "service_tier=default",
@@ -460,6 +472,7 @@ export function createCliAdapter(
     backend: Backend,
     input: GenerateInput,
     images: string[],
+    mcp: PreparedMcp,
   ): AsyncGenerator<OutputEvent> {
     const agent = Boolean(input.folder);
     const usageFile = backend.adapter === "copilot" ? usageFilePath() : undefined;
@@ -483,14 +496,16 @@ export function createCliAdapter(
       session,
       usageFile,
       images,
+      mcp,
     );
     const command = backend.command ?? backend.adapter;
-    const keys = keysInUse(backend);
+    const serverEnvs = agent ? (input.mcpServers ?? []).map((server) => server.env ?? {}) : [];
+    const keys = [...keysInUse(backend), ...serverEnvs.flatMap((own) => Object.values(own))];
     const failed = (output: string, code: number | null) =>
       classifyFailure(redactKeys(output, keys), command, code);
     const child = spawn(command, args, {
       cwd: input.folder || sandboxDir(),
-      env: { ...childEnv(backend), ...env },
+      env: { ...childEnv(backend), ...env, ...mcp.env },
       windowsHide: true,
     });
 
@@ -608,6 +623,13 @@ export function createCliAdapter(
       }
     }
     const images: string[] = [];
+    // A chat stays tool-free, so it never gets a server.
+    const mcp = prepareMcp(
+      backend,
+      input.folder ? (input.mcpServers ?? []) : [],
+      childEnv(backend),
+      input.folder ?? "",
+    );
     try {
       for (const image of input.attachments) {
         const file = imageFilePath(image);
@@ -615,8 +637,9 @@ export function createCliAdapter(
         // Readable only by this user, since the temp folder is shared on Linux.
         writeFileSync(file, Buffer.from(image.data, "base64"), { mode: 0o600 });
       }
-      yield* run(backend, input, images);
+      yield* run(backend, input, images, mcp);
     } finally {
+      mcp.remove();
       for (const image of images) rmSync(image, { force: true });
     }
   };
