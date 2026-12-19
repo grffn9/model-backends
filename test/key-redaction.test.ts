@@ -11,7 +11,14 @@ import { geminiAdapter } from "../src/adapters/gemini.ts";
 import { openaiAdapter } from "../src/adapters/openai.ts";
 import { runWithFallback } from "../src/fallback.ts";
 import type { RunEvent } from "../src/fallback.ts";
-import { keysInUse, redactError, redactKeys } from "../src/redact.ts";
+// From the package's entry point, since an app's own adapter needs them.
+import {
+  errorFromFetch,
+  errorFromStatus,
+  keysInUse,
+  redactError,
+  redactKeys,
+} from "../src/index.ts";
 import { withoutSecrets } from "../src/secret-env.ts";
 import { BackendError } from "../src/types.ts";
 import type { Adapter, AdapterName, Backend, FailureKind, GenerateInput } from "../src/types.ts";
@@ -511,6 +518,33 @@ test("every secret variable the source names is removed from errors", () => {
     );
     assert.deepEqual(missed, [], "add these to SIGN_IN_ENVS, or to NOT_SECRET here");
   }
+});
+
+test("an app's own adapter can take the key out before a long reply is cut", async () => {
+  process.env.TEST_KEY = KEY;
+  const backend = makeBackend({ id: "x", adapter: "mine", apiKeyEnv: "TEST_KEY" });
+  // eslint-disable-next-line require-yield
+  const mine: Adapter = async function* (own, input) {
+    const keys = keysInUse(own);
+    try {
+      const response = await fetch("https://example.test", { signal: input.signal });
+      throw errorFromStatus(response.status, redactKeys(await response.text(), keys), "5");
+    } catch (error) {
+      throw redactError(errorFromFetch(error, input.signal), keys);
+    }
+  };
+  // From a key that ends before the cut at 300 characters to one that starts after it.
+  for (let padding = 250; padding <= 305; padding += 5) {
+    answerWith(`${"x".repeat(padding)} ${KEY}`, 429);
+    assertClean(await failing(backend, mine));
+    const error = await failure(mine, backend);
+    assertNoKey(error.message, `the error after ${padding} characters`);
+    assert.deepEqual([error.kind, error.retryAfterMs], ["rate_limit", 5_000]);
+  }
+  globalThis.fetch = (async () => {
+    throw new Error(`proxy refused ${KEY}`);
+  }) as unknown as typeof fetch;
+  assert.equal((await failure(mine, backend)).message, "proxy refused [key]");
 });
 
 test("an app's own adapter that quotes the key is covered by the fallback", async () => {

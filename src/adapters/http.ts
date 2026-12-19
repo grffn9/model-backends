@@ -8,6 +8,11 @@ export function parseRetryAfter(value: string | null | undefined): number | unde
   return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
 }
 
+/**
+ * The failure a provider's HTTP error stands for, with the first 300 characters of its reply. A
+ * reply can quote the key, and a key cut in half no longer matches, so take it out first:
+ * `errorFromStatus(status, redactKeys(text, keysInUse(backend)), retryAfter)`.
+ */
 export function errorFromStatus(
   status: number,
   detail: string,
@@ -24,6 +29,7 @@ export function errorFromStatus(
   return new BackendError("bad_request", message);
 }
 
+/** The failure a thrown error stands for. Its message can hold the key: see redactError. */
 export function errorFromFetch(error: unknown, signal: AbortSignal): BackendError {
   if (error instanceof BackendError) return error;
   if (signal.aborted) return new BackendError("cancelled", "Request cancelled");
