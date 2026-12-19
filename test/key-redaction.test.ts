@@ -495,6 +495,9 @@ const SIGNS = "Summer2026!";
 const secretsOf = (command: string, ...args: string[]) =>
   mcpSecrets({ name: "notes", command, args });
 
+/** The password in a JSON text, as that text writes it. */
+const quoted = (json: string) => /dbPassword\\*":\\*"(.*?)\\*"/.exec(json)?.[1] ?? "";
+
 /** How a server's command line reads in an error. */
 const commandLine = (command: string, ...args: string[]) =>
   redactKeys([command, ...args].join(" "), secretsOf(command, ...args));
@@ -517,7 +520,10 @@ test("a token on an MCP server's command line is found however it is given", () 
     }
     const config = JSON.stringify({ notes: { dbPassword: secret } });
     for (const form of [config, JSON.stringify(config)]) {
-      assert.equal(line("--config", form), shown("--config [key]"));
+      assert.equal(
+        line("--config", form),
+        shown(`--config ${form.replace(quoted(form), "[key]")}`),
+      );
       assert.equal(
         redactKeys(`no entry for ${secret}`, secretsOf("npx", form)),
         "no entry for [key]",
@@ -537,6 +543,11 @@ test("a token in an address an MCP server takes is found, and the address stays 
     [`me:${SIGNS}@tcp(db.test:3306)/app`, "me:[key]@tcp(db.test:3306)/app"],
     [`me:${WORDS}@127.0.0.1:3306/app`, "me:[key]@127.0.0.1:3306/app"],
     [`me/${SIGNS}@db.test:1521/XE`, "me/[key]@db.test:1521/XE"],
+    [`me/${SIGNS}@//db.test:1521/XE`, "me/[key]@//db.test:1521/XE"],
+    // Not written as %2F and the like, so no program can read the address, and some quote it.
+    [`postgresql://me:${BASE64}@db.test:5432/app`, "postgresql://me:[key]@db.test:5432/app"],
+    ["postgresql://me:20262027#Summer@db.test/app", "postgresql://me:[key]@db.test/app"],
+    ["https://a.test/s/uCIhxryDx7_wwe-l_HfqGt/mcp", "https://a.test/s/[key]/mcp"],
   ];
   for (const [address = "", expected] of lines) {
     assert.equal(commandLine("notes", address), `notes ${expected}`);
@@ -567,6 +578,14 @@ test("a token in a whole command given as one argument is found", () => {
   }
 });
 
+test("an argument after a flag that already has its value is not taken for it", () => {
+  const given = [`--api-key=${TOKEN}`, "--tools=everything", "serve-mcp-here"];
+  assert.equal(
+    commandLine("npx", ...given),
+    "npx --api-key=[key] --tools=everything serve-mcp-here",
+  );
+});
+
 test("the part of a secret a CLI may quote alone is found too", () => {
   const refused = (secret: string, server: Partial<McpServer>) =>
     redactKeys(`401 for ${secret}`, mcpSecrets({ name: "n", command: "npx", args: [], ...server }));
@@ -576,7 +595,7 @@ test("the part of a secret a CLI may quote alone is found too", () => {
     assert.equal(refused(secret, { args: ["-H", `X-Mine: Bearer ${secret}`] }), "401 for [key]");
     const envs: Record<string, string>[] = [
       { NOTES_PAT: secret },
-      ...(secret === WORDS ? [] : [{ WHATEVER: secret }]),
+      ...(secret === WORDS ? [] : [{ WHATEVER: secret }, { WHATEVER: `Bearer ${secret}` }]),
       { AUTH_HEADER: `Bearer ${secret}` },
       { MCP_HEADERS: JSON.stringify({ Authorization: `Bearer ${secret}` }) },
       { DATABASE_URI: `me:${secret}@tcp(db.test:3306)/app` },
@@ -611,13 +630,41 @@ test("the rest of an MCP server's command line stays readable", () => {
     ["notes", "--credentials", "/home/someone/service-account.json", "--api-key-env", "NOTES_KEY"],
     ["notes", "--use-session", "--read-only", "--author", "someone-else", "--include", "src/**"],
     ["psql-mcp", "-h", "db.example.test", "-U", "someone-else"],
+    ["npx", "-y", "@someone/mcp", "--no-auth", "--transport=stdio", "--passthrough", "everything"],
+    ["uv", "run", "-p", "python3.12", "--with", "mcp[cli]>=1.2", "mcp", "run", "server.py"],
+    ["docker", "compose", "-p", "web-shop", "run", "notes-server"],
+    ["C:\\Program Files (x86)\\nodejs\\node.exe", "server.js", "--oauth2Proxy", "enabled-here"],
+    ["docker", "run", "--mount", "type=bind,src=/Users/someone/Desktop,dst=/projects/Desktop"],
+    ["npx", "mcp-remote", "https://a.test/mcp", "--header", "Authorization: Bearer ${NOTES_TOKEN}"],
     ["psql-mcp", "postgresql://postgres:postgres@localhost:5432/app"],
   ];
   for (const [command = "", ...args] of lines) {
     assert.equal(commandLine(command, ...args), [command, ...args].join(" "));
   }
-  const env = { STAGE: "production", LOG_DIR: "/var/log/notes", NOTES_URL: "https://a.test/mcp" };
+  const env = {
+    AZURE_DEVOPS_DEFAULT_PROJECT: "WebShopPlatform",
+    EMBEDDING_MODEL: "sentence-transformers/all-MiniLM-L6-v2",
+    GITHUB_REPOSITORY: "acme2/web-shop",
+    KEYCLOAK_REALM: "production",
+    NOTES_AUTH_FLOW: "service_principal",
+    NOTES_KEY_FILE: "C:\\keys\\notes.pem",
+    NOTES_TITLE: "My Notes 2026",
+    NOTES_TOKEN: "${NOTES_TOKEN}",
+    NOTES_URL: "https://a.test/mcp?q=me@a.test",
+    OLLAMA_MODEL: "llama3.2:latest",
+    POSTGRES_PASSWORD: "postgres",
+    TZ: "America/New_York",
+  };
   assert.deepEqual(mcpSecrets({ name: "notes", command: "notes", args: [], env }), []);
+});
+
+test("a secret whose name says so is found whatever it looks like", () => {
+  for (const secret of ["SUMMER_2026", "/Winter2026!", "~/letmein", "letmeinplease", "20262027"]) {
+    const env = { DB_PASSWORD: secret };
+    assert.deepEqual(mcpSecrets({ name: "notes", command: "notes", args: [], env }), [secret]);
+    assert.equal(commandLine("notes", "--db-password", secret), "notes --db-password [key]");
+    assert.equal(commandLine("notes", `--dbPassword=${secret}`), "notes --dbPassword=[key]");
+  }
 });
 
 test("a server from a config file that left something out is taken as it is", () => {

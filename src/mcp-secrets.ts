@@ -1,41 +1,41 @@
 import type { McpServer } from "./types.ts";
 
-/** What a flag, variable, header or setting is called when its value is a password or token. */
-const SECRET_NAME =
-  /key|token|secret|pass|phrase|pw|auth(?!or(?!iz))|cred|bearer|cookie|session|jwt|mnemonic|private|seed|pat$|^(?:code|sig)$/i;
-/** The same words in a name for something about the secret, as in `--auth-type` or `KEY_FILE`. */
-const ABOUT_SECRET =
-  /(?:mode|type|method|scheme|provider|name|limit|timeout|file|dir|path|host|port|ur[il]|env)$/i;
-const ONLY_FLAG = /^(?:--[a-z][a-z-]*|-[A-Za-z]{1,2})$/;
+/** A word that says a name's value is a secret, as in NOTES_API_KEY, --db-password or accessToken. */
+const SECRET_WORD =
+  /^(?:auth|authorization|bearer|cookies?|cred(?:ential)?s?|jwt|mnemonic|oauth|pat|phrase|pw|session)$|(?:key|token|secret|password|passwd|passphrase|passcode|pwd|(?<!by|com)pass)s?$/i;
+/** A last word that makes it a name for something about the secret, as in --auth-type or KEY_FILE. */
+const ABOUT_WORD =
+  /^(?:audience|dir|domain|enabled|endpoint|env|environment|file|flow|host|id|issuer|limit|method|mode|name|path|port|provider|realm|region|scheme|scope|server|timeout|ttl|type|ur[il])s?$/i;
 const HEADER_FLAG = /^(?:--?headers?|-H)$/;
 const USER_FLAG = /^(?:--user|-u)$/;
+const FLAG = /^--?[A-Za-z][\w.-]*$/;
+/** A flag and not a token that starts with a dash, where either could stand. */
+const ONLY_FLAG = /^(?:--[A-Za-z][A-Za-z-]*|-[A-Za-z]{1,2})$/;
 /** A shell's flag for the command to run, which then comes as one argument. */
 const RUNS_COMMAND = /^(?:-l?c|\/[ck])$/i;
+/** Programs that start others. Their own -p is a port, a project, a version or a package. */
+const STARTS_OTHERS = /(?:^|[\\/])(?:docker|podman|uv)(?:\.exe)?$/i;
+const STARTS_PACKAGE = /(?:^|[\\/])(?:bunx|npx|pnpx|uvx)(?:\.(?:cmd|exe))?$/i;
 const HARMLESS_HEADER = /^(?:accept|content|host|origin|referer|user-agent)/i;
 
-/** An address shows where a server connects, so only the secrets inside one are removed. */
-const ADDRESS = /^[a-z][a-z\d+.-]*:\/\/\S+$/i;
-const ADDRESS_PASSWORD = /:\/\/([^\s/:@]*):(?!\d+[?#])([^\s/]+)@/g;
+/** Only the secrets inside an address are removed, so that a text still shows where it goes. */
+const ADDRESS = /[a-z][a-z\d+.-]*:\/\/[^\s"']+/gi;
+const ADDRESS_PASSWORD = /:\/\/([^\s/?#:@]*):([^\s/?#]*)@/;
+/** The same with a /, ? or # in the password, which has to be written as %2F and the like. */
+const BROKEN_PASSWORD = /:\/\/([^\s:@]*):(\S*)@/;
 /** A database's address without `://`: `me:pass@tcp(host)/db`, `me:pass@host`, `me/pass@host:1/db`. */
 const SHORT_ADDRESS =
-  /^(?!(?:[a-z]|docker|file|git|github|gitlab|jsr|npm|workspace):)(?:([^\s/:@]+):(?!\/\/)(\S+)@(?!sha\d+:)[\w.([-]+|([^\s/:@]+)\/(\S+)@[\w.-]+:\d+\/)/;
+  /^(?!(?:[a-z]|docker|file|git|github|gitlab|jsr|npm|workspace):)(?:([^\s/:@]+):(?!\/\/)(\S+)@(?!sha\d+:)[\w.([-]+|(?:jdbc:oracle:\w+:)?([^\s/:@]+)\/(\S+)@(?:\/\/)?[\w.-]+:\d+\/)/i;
 
-/** A folder or file in full. A token can start with a slash too, but then often has + or = in it. */
-const PATH = /^(?:[a-z]:[\\/]|\\\\|~?\/|~\\|\.{1,2}[\\/])[^+=]*$/i;
 const FILE = /^[\w.-]+\.(?:[cm]?[jt]s|db|env|jar|json|pem|py|sqlite3?|toml|ya?ml)$/i;
-/** A variable's name or a placeholder for it, as in `--api-key-env NOTES_KEY` or `${NOTES_KEY}`. */
-const VARIABLE = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|\$\{?[A-Z][A-Z0-9_]*\}?)$/;
+/** A file or folder in full: a name with an ending, or at least two folders deep. */
+const PATH =
+  /^(?:[a-z]:|~|\.{1,2})?[\\/](?:[\w\s.@()~-]*[\\/]){0,40}(?:[\w\s@()~-]+\.\w{1,6}|(?<=[\\/][\w\s.@()~-]+[\\/])[\w\s.@()~-]*)$/i;
+/** Where a variable's value will go, as in `Bearer ${NOTES_TOKEN}`. */
+const PLACEHOLDER = /^(?:\w+\s+)?\$(?:\{[^}]*\}|[A-Z_][A-Z\d_]*)$/;
 /** Ports, and a host or address with them, as in `8080:8080` and `127.0.0.1:3000`. */
 const NETWORK = /^(?:[\w.-]+:)?\d{1,5}(?:[.:]\d{1,5})*$/;
-/** What runs a package, whose own `-p` names one. */
-const RUNS_PACKAGE = /(?:^|[\\/])(?:bunx|npx|pnpx|uvx)(?:\.(?:cmd|exe))?$/i;
 const PACKAGE = /^(?:@[\w.-]+\/[\w.-]+(?:@[\w.-]+)?|[\w.-]+@\d[\w.-]*)$/;
-/** Everything packages, hosts, versions, models and lists of them are written with. */
-const PLAIN = /^[\w@.,/\\:~^*-]*$/;
-/** A value with no flag's name to say what it is: a password seldom has only two of the three. */
-const MIXED = /^(?=[^/]*[a-z])(?=[^/]*[A-Z])(?=[^/]*\d)[^/]*$/;
-/** An ordinary setting, such as `production`, `us-east-1` or `notes,tasks`. */
-const ORDINARY = /^(?:[a-z]+(?:[-_.,/:][a-z\d]+)*|\d+)$/;
 /** What databases are first set up with: no secret, and words that other text needs. */
 const DEFAULT_PASSWORD = /^(?:changeme|minioadmin|password|postgres(?:ql)?)$/i;
 
@@ -44,62 +44,86 @@ const DEFAULT_PASSWORD = /^(?:changeme|minioadmin|password|postgres(?:ql)?)$/i;
  * so a name inside another's value is found too, as in an address's query.
  */
 const PAIR =
-  /(?<![\w-])(?=([\w-]+)(?:\\*["'])?\s*[=:]\s*(?!\/\/)(?:(\\*["'])(.{1,4096}?)\2|((?:[\w-]*(?:basic|bearer|key|token)\s+)?[^\s"'&;,]+)))/gis;
+  /(?<![\w-])(?=([\w-]+)(?:\\*["'])?\s*[=:]\s*(?!\/\/)(?:(\\*["'])(.{1,4096}?)\2|((?:[\w-]*(?:basic|bearer|key|token)\s+)?[^\s"'&;,]{1,4096})))/gis;
 /** The token in a header's value, as in `Bearer abc`. */
-const AFTER_SCHEME = /^[\w-]*(?:basic|bearer|key|token)\s+(\S+)$/i;
+const AFTER_SCHEME = /(?:^|[\s"':=])[\w-]*(?:basic|bearer|key|token)\s+([^\s"',;]+)/gi;
 /** `NAME=value`, and not the end of a token such as `YWJj==`. */
 const ASSIGNED = /^(-{0,2}[\w-]+)=([^=][^]*)$/;
 
-const isSecretName = (name: string) => SECRET_NAME.test(name) && !ABOUT_SECRET.test(name);
+const BASE64 = /^(?=.*\d)[\w+/-]{16,}={1,2}$/;
+const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+/** One word with letters, digits and a sign that names, versions and paths don't have. */
+const LIKE_PASSWORD = /^(?=.*\d)(?=.*[a-z])(?=.*[!#$%&])[^\s/=<>(){}[\]]+$/i;
+
+/** Whether a name says its value is a secret: a flag's, a variable's, a header's or a setting's. */
+function isSecretName(name: string): boolean {
+  const words = name.split(/[-_.]+|(?<=[a-z\d])(?=[A-Z])/).filter(Boolean);
+  // `code` and `sig` are what some addresses call the key in their query.
+  if (/^(?:code|sig)$/i.test(name)) return true;
+  return (
+    words.some((word) => SECRET_WORD.test(word)) &&
+    !ABOUT_WORD.test(words.at(-1) ?? "") &&
+    words[0] !== "no"
+  );
+}
 
 /** Whether letters and digits are mixed as in a token, and not as in `web3dashboard` or `k8s`. */
 function looksRandom(word: string): boolean {
   const runs = word.split(/(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)/i).length;
   return word.length >= 16 ? runs > 1 : word.length >= 8 && runs > 3;
 }
-const UUID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const randomPieces = (text: string) =>
   text
     .split(/[^\w.-]+/)
     .filter((piece) => UUID.test(piece) || piece.split(/[-._]/).some(looksRandom));
 
-/** Whether a value says where something is, and so can't be the secret itself. */
 const isPlace = (value: string) =>
-  (PATH.test(value) || FILE.test(value) || VARIABLE.test(value)) && !randomPieces(value).length;
+  (PATH.test(value) || FILE.test(value)) && !randomPieces(value).length;
 
-/** Whether a value is plainly no secret, when its name doesn't say that it is one. */
-function isPlain(name: string, value: string): boolean {
-  if (name && !name.startsWith("-")) return ORDINARY.test(value) || NETWORK.test(value);
-  return PLAIN.test(value) && (name !== "" || !MIXED.test(value));
-}
-
-/** A secret as it is given, and the forms of it that may be quoted by themselves. */
-function formsOf(secret: string): string[] {
-  const forms = [secret, AFTER_SCHEME.exec(secret)?.[1] ?? secret];
+function decoded(value: string): string {
   try {
-    return [...forms, decodeURIComponent(secret)];
+    return decodeURIComponent(value);
   } catch {
-    return forms;
+    return value;
   }
 }
 
-/** The secrets written inside a longer value, such as an address, a header or JSON. */
-function secretsWithin(text: string): string[] {
-  const pairs = [...text.matchAll(PAIR)].flatMap(([, name = "", , quoted, bare = ""]) => {
-    const value = quoted ?? bare;
-    return isSecretName(name) && !ADDRESS.test(value) && !isPlace(value) ? formsOf(value) : [];
+/** A value that its name says is a secret, unless it only says where one is. */
+function secretIn(value: string): string[] {
+  if (PLACEHOLDER.test(value) || isPlace(value) || /^[a-z][a-z\d+.-]*:\/\//i.test(value)) return [];
+  return [value, decoded(value)];
+}
+
+/** The password and tokens in an address. Its other parts stay readable. */
+function secretsInAddress(address: string): string[] {
+  const [, user, password = ""] =
+    ADDRESS_PASSWORD.exec(address) ??
+    (URL.canParse(address) ? null : BROKEN_PASSWORD.exec(address)) ??
+    [];
+  // A part of the path or query can be a token, whose signs may be written as %2F and the like.
+  const tokens = address.split(/[/?&=#]+/).filter((part) => {
+    const letters = part.replace(/%[\da-f]{2}|[-_]/gi, "");
+    return /^(?=.*\d)(?=.*[a-z])(?=.*[A-Z])\w{16,}$/.test(letters);
   });
+  return [...(password === user ? [] : [password]), ...tokens].flatMap((own) => [
+    own,
+    decoded(own),
+  ]);
+}
+
+/** The secrets written inside a longer text, such as an address, a header or JSON. */
+function secretsWithin(text: string): string[] {
   const [, user, password, owner, ownerPassword] = SHORT_ADDRESS.exec(text) ?? [];
-  const passwords = [
-    ...[...text.matchAll(ADDRESS_PASSWORD)].map(([, name, value]) => [name, value]),
-    [user, password],
-    [owner, ownerPassword],
-  ].flatMap(([name, value]) => (value && value !== name ? formsOf(value) : []));
-  // A token in an address's path, where its signs are written as %2F and the like.
-  const encoded = text
-    .split(/[\s"'/?&=#]+/)
-    .filter((part) => /%[\da-f]{2}/i.test(part) && looksRandom(part.replace(/%[\da-f]{2}/gi, "")));
-  return [...pairs, ...passwords, ...encoded.flatMap(formsOf), ...randomPieces(text)];
+  return [
+    ...[...text.matchAll(PAIR)].flatMap(([, name = "", , quoted, bare = ""]) =>
+      isSecretName(name) ? secretIn(quoted ?? bare) : [],
+    ),
+    ...[...text.matchAll(AFTER_SCHEME)].flatMap(([, token = ""]) => secretIn(token)),
+    ...(text.match(ADDRESS) ?? []).flatMap(secretsInAddress),
+    ...(password && password !== user ? [password] : []),
+    ...(ownerPassword && ownerPassword !== owner ? [ownerPassword] : []),
+    ...randomPieces(text),
+  ];
 }
 
 /** Everything that may be secret in a value given for `name`: a flag, a variable or nothing. */
@@ -110,35 +134,32 @@ function secretsInValue(name: string, value: string): string[] {
     [, name = "", value = ""] = inner;
     inner = ASSIGNED.exec(value);
   }
-  let secret = isSecretName(name);
+  let isSecret = isSecretName(name);
   const [, label = "", rest = ""] = /^([\w-]+):\s*([^]+)$/.exec(value) ?? [];
-  const isHeader = HEADER_FLAG.test(name);
-  if (rest && (isHeader || USER_FLAG.test(name)) && !NETWORK.test(value) && !isPlace(value)) {
-    if (isHeader && HARMLESS_HEADER.test(label)) return [];
-    // The header's name, or the user's, stays readable.
-    secret = true;
-    value = rest;
+  if (rest && (HEADER_FLAG.test(name) || USER_FLAG.test(name))) {
+    // The header's name, or the user's, stays readable. A host or a script can stand here too.
+    isSecret = !HARMLESS_HEADER.test(label) && !NETWORK.test(value) && !isPlace(value);
+    if (isSecret) value = rest;
   } else if (name === "-p" || name === "-k") {
-    secret = !NETWORK.test(value) && !PACKAGE.test(value);
-  } else if (!secret && /\s--?[a-z]/i.test(value)) {
-    return secretsInCommand(value);
+    isSecret = !NETWORK.test(value) && !PACKAGE.test(value);
   }
-  if (isPlace(value) || (!secret && PATH.test(value))) return [];
-  const within = secretsWithin(value);
-  const isAddress = ADDRESS.test(value) || SHORT_ADDRESS.test(value);
-  return isAddress || (!secret && isPlain(name, value)) ? within : [...formsOf(value), ...within];
+  if (!isSecret && /\s--?[a-z]/i.test(value)) return secretsInCommand(value);
+  const whole = isSecret || BASE64.test(value) || LIKE_PASSWORD.test(value);
+  return [...(whole ? secretIn(value) : []), ...secretsWithin(value)];
 }
 
 function secretsInArgs(command: string, args: string[]): string[] {
-  const own = args.findIndex((arg) => !arg.startsWith("-"));
+  const firstValue = args.findIndex((arg) => !arg.startsWith("-"));
   return args.flatMap((arg, index) => {
     const before = args[index - 1] ?? "";
-    if (before === "-p" && index === own && RUNS_PACKAGE.test(command)) return [];
     if (RUNS_COMMAND.test(before)) return secretsInCommand(arg);
     if (ONLY_FLAG.test(arg)) return [];
     // `--headers NAME VALUE` gives the name as an argument of its own.
-    const isName = before.startsWith("-") || HEADER_FLAG.test(args[index - 2] ?? "");
-    return secretsInValue(isName ? before : "", arg);
+    const isNamed = FLAG.test(before) || HEADER_FLAG.test(args[index - 2] ?? "");
+    const isOther =
+      STARTS_OTHERS.test(command) || (STARTS_PACKAGE.test(command) && index === firstValue);
+    const own = /^--?[A-Za-z][\w.-]*=/.test(arg) || (before === "-p" && isOther);
+    return secretsInValue(isNamed && !own ? before : "", arg);
   });
 }
 
@@ -147,14 +168,17 @@ function secretsInCommand(command: string): string[] {
   const words = command.match(/(?:[^\s"']|"[^"]*"|'[^']*')+/g) ?? [];
   const unquoted = words.map((word) => word.replace(/"([^"]*)"|'([^']*)'/g, "$1$2"));
   const [program = "", ...args] = unquoted;
-  return [...secretsWithin(command), ...secretsInArgs(program, args)];
+  return [
+    ...secretsWithin(command),
+    ...secretsInArgs(program, args),
+    ...secretsInValue("", program),
+  ];
 }
 
 /**
- * What an MCP server is started with that is, or may be, a secret, for redactKeys: in its
- * variables, and on its command line, where many servers take a token. Anything that isn't plainly
- * something else counts as one. Flags, packages, folders, hosts and ordinary names don't, so a
- * text that quotes the command can still be followed.
+ * The secrets an MCP server is started with, for redactKeys: in its variables, and on its command
+ * line, where many servers take a token. They are known by their name, or else by looking like a
+ * password or token, so that a text can still name the server's package, folder, host or repo.
  */
 export function mcpSecrets({ command, args, env }: McpServer): string[] {
   const found = [
@@ -163,5 +187,5 @@ export function mcpSecrets({ command, args, env }: McpServer): string[] {
     ...secretsInArgs(command, (args ?? []).map(String)),
     ...Object.entries(env ?? {}).flatMap(([name, value]) => secretsInValue(name, String(value))),
   ];
-  return [...new Set(found)].filter((secret) => !DEFAULT_PASSWORD.test(secret));
+  return [...new Set(found)].filter((secret) => secret && !DEFAULT_PASSWORD.test(secret));
 }

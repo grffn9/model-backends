@@ -532,7 +532,11 @@ export function createCliAdapter(
       // The host's own secrets too, such as AWS_SECRET_ACCESS_KEY, which a CLI inherits.
       ...secretsIn(childVariables),
       ...secretsIn(input.cliSettings?.claude?.env),
-      ...(agent ? (input.mcpServers ?? []) : []).flatMap(mcpSecrets),
+      // All of a server's variables, since an error can do without a harmless one's value.
+      ...(agent ? (input.mcpServers ?? []) : []).flatMap((server) => [
+        ...Object.values(server.env ?? {}),
+        ...mcpSecrets(server),
+      ]),
     ];
     const failed = (output: string, code: number | null) =>
       classifyFailure(redactKeys(output, keys), command, code);
