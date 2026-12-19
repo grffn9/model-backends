@@ -113,6 +113,20 @@ export interface McpServer {
   env?: Record<string, string>;
 }
 
+/**
+ * Settings for one agent run, for the CLIs that take them. They are used over the CLI's own for
+ * that run only, and never written to its settings or to the folder it works in.
+ */
+export interface CliSettings {
+  /** Claude Code: settings as in its settings.json, such as `hooks`, which add to the user's. */
+  claude?: Record<string, unknown>;
+  /**
+   * Codex: settings by their key in its config.toml, such as tool_output_token_limit. Numbers and
+   * switches only, since they go on a command line, which each system quotes its own way.
+   */
+  codex?: Record<string, number | boolean>;
+}
+
 export interface GenerateInput {
   messages: ChatMessage[];
   attachments: Attachment[];
@@ -141,6 +155,8 @@ export interface GenerateInput {
    * can't be passed safely (see codexServers). Antigravity can't take any. Chats never get one.
    */
   mcpServers?: McpServer[];
+  /** Agent runs only: settings for this run, where its CLI takes them. Chats ignore it. */
+  cliSettings?: CliSettings;
   /** Sent as the system prompt; CLIs, which take none, get it ahead of the prompt. */
   instructions?: string;
   /**

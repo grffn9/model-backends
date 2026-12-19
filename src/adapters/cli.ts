@@ -10,6 +10,8 @@ import { keysInUse, redactKeys } from "../redact.ts";
 import { withoutSecrets } from "../secret-env.ts";
 import { prepareMcp } from "./cli-mcp.ts";
 import type { McpInvocation, PreparedMcp } from "./cli-mcp.ts";
+import { writePrivateJson } from "./private-file.ts";
+import type { PrivateFile } from "./private-file.ts";
 import { AgentStream, parseCopilotUsage, usageSince } from "./agent-stream.ts";
 import type { StreamEvent } from "./agent-stream.ts";
 import { BackendError } from "../types.ts";
@@ -18,6 +20,7 @@ import type {
   Attachment,
   Backend,
   ChatMessage,
+  CliSettings,
   Effort,
   GenerateInput,
   OutputEvent,
@@ -44,7 +47,15 @@ const CLAUDE_AGENT_ENV = {
   BASH_MAX_TIMEOUT_MS: CLAUDE_COMMAND_TIMEOUT_MS,
 };
 /** Flag settings outrank the user's own, so an unattended run gets the default style. */
-const CLAUDE_DEFAULT_STYLE = JSON.stringify({ outputStyle: "default" });
+const CLAUDE_LEAN = { outputStyle: "default" };
+
+/** A run's settings (see CliSettings) in the form its CLI takes them. */
+export interface SettingsInvocation {
+  /** Claude Code: a settings file to pass by path, in place of the ones a lean run passes. */
+  claudeFile?: string;
+  codex?: CliSettings["codex"];
+}
+
 /** Held back so a short "limit reached" reply on exit 0 is not shown as an answer. */
 const HOLD_BACK_CHARS = 400;
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g");
@@ -190,7 +201,7 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * `images` are the paths of image files to attach. Only Codex takes them.
  *
  * `mcp` is what prepareMcp made of the servers an agent gets besides its CLI's own. Claude Code
- * and Copilot take a config file and Codex takes settings; a chat ignores it.
+ * and Copilot take a config file and Codex takes settings; a chat ignores it, and `settings` too.
  */
 export function buildInvocation(
   backend: Backend,
@@ -202,6 +213,7 @@ export function buildInvocation(
   usageFile?: string,
   images: string[] = [],
   mcp: McpInvocation = {},
+  settings: SettingsInvocation = {},
 ): {
   args: string[];
   stdin?: string;
@@ -240,6 +252,9 @@ export function buildInvocation(
         ...(named ? { sessionId: named } : {}),
       };
     case "claude-cli": {
+      // Claude Code takes one --settings, so the file holds the lean run's settings too.
+      const claudeSettings =
+        (agent && settings.claudeFile) || (lean ? JSON.stringify(CLAUDE_LEAN) : undefined);
       const mcpFiles = [lean?.mcpConfig, mcpFile].filter((file) => file !== undefined);
       return {
         args: [
@@ -257,14 +272,9 @@ export function buildInvocation(
                 "--strict-mcp-config",
                 "--disable-slash-commands",
               ]),
-          ...(lean
-            ? [
-                "--exclude-dynamic-system-prompt-sections",
-                "--settings",
-                CLAUDE_DEFAULT_STYLE,
-                "--strict-mcp-config",
-              ]
-            : []),
+          ...(lean ? ["--exclude-dynamic-system-prompt-sections"] : []),
+          ...(claudeSettings ? ["--settings", claudeSettings] : []),
+          ...(lean ? ["--strict-mcp-config"] : []),
           // Of two servers with one name, the last file's is used.
           ...(mcpFiles.length ? ["--mcp-config", ...mcpFiles] : []),
           // Unless the session is kept, keeps these runs out of the user's own session list.
@@ -303,6 +313,10 @@ export function buildInvocation(
           // Without a sandbox, search defaults to live pages: slower, and open to injection.
           ...(lean ? ["-c", "web_search=cached"] : []),
           ...(agent ? (mcp.settings ?? []) : []).flatMap((setting) => ["-c", setting]),
+          ...Object.entries(agent ? (settings.codex ?? {}) : {}).flatMap(([key, value]) => [
+            "-c",
+            `${key}=${value}`,
+          ]),
           // Standard speed: some models default to Fast, which spends credits twice as fast.
           "-c",
           "service_tier=default",
@@ -474,6 +488,7 @@ export function createCliAdapter(
     input: GenerateInput,
     images: string[],
     mcp: PreparedMcp,
+    settings: SettingsInvocation,
   ): AsyncGenerator<OutputEvent> {
     const agent = Boolean(input.folder);
     const usageFile = backend.adapter === "copilot" ? usageFilePath() : undefined;
@@ -498,6 +513,7 @@ export function createCliAdapter(
       usageFile,
       images,
       mcp,
+      settings,
     );
     const command = backend.command ?? backend.adapter;
     const serverEnvs = agent ? (input.mcpServers ?? []).map((server) => server.env ?? {}) : [];
@@ -640,6 +656,7 @@ export function createCliAdapter(
       childEnv(backend),
       input.folder ?? "",
     );
+    let settingsFile: PrivateFile | undefined;
     try {
       for (const image of input.attachments) {
         const file = imageFilePath(image);
@@ -647,9 +664,20 @@ export function createCliAdapter(
         // Readable only by this user, since the temp folder is shared on Linux.
         writeFileSync(file, Buffer.from(image.data, "base64"), { mode: 0o600 });
       }
-      yield* run(backend, input, images, mcp);
+      const claude = input.folder && backend.adapter === "claude-cli" && input.cliSettings?.claude;
+      if (claude) {
+        // A file, since other users can read a command line, and Windows can't pass every
+        // setting on one safely.
+        settingsFile = writePrivateJson("settings", {
+          ...(input.unattended ? CLAUDE_LEAN : {}),
+          ...claude,
+        });
+      }
+      const settings = { claudeFile: settingsFile?.file, codex: input.cliSettings?.codex };
+      yield* run(backend, input, images, mcp, settings);
     } finally {
       mcp.remove();
+      settingsFile?.remove();
       for (const image of images) rmSync(image, { force: true });
     }
   };
