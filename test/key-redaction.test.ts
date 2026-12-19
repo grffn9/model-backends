@@ -11,9 +11,17 @@ import { geminiAdapter } from "../src/adapters/gemini.ts";
 import { openaiAdapter } from "../src/adapters/openai.ts";
 import { runWithFallback } from "../src/fallback.ts";
 import type { RunEvent } from "../src/fallback.ts";
-import { keysInUse, redactError, redactKeys } from "../src/redact.ts";
+// From the package's entry point, since an app's own adapter needs them.
+import {
+  errorFromFetch,
+  errorFromStatus,
+  keysInUse,
+  redactError,
+  redactKeys,
+} from "../src/index.ts";
+import { withoutSecrets } from "../src/secret-env.ts";
 import { BackendError } from "../src/types.ts";
-import type { Adapter, Backend, FailureKind } from "../src/types.ts";
+import type { Adapter, AdapterName, Backend, FailureKind, GenerateInput } from "../src/types.ts";
 import { copilotCliLogin } from "../src/user-logins.ts";
 import { UsageLedger } from "../src/usage.ts";
 import {
@@ -31,7 +39,13 @@ const KEY = "made-up-Key_0123456789abcdefghijklmnopqrstuv";
 const FRAGMENT = 8;
 
 const realFetch = globalThis.fetch;
-const ENV = ["TEST_KEY", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE", "GH_TOKEN"] as const;
+const ENV = [
+  "TEST_KEY",
+  "ANTHROPIC_CONFIG_DIR",
+  "ANTHROPIC_PROFILE",
+  "AWS_SECRET_ACCESS_KEY",
+  "GH_TOKEN",
+] as const;
 const savedEnv = ENV.map((name) => process.env[name]);
 const folders: string[] = [];
 afterEach(() => {
@@ -96,6 +110,28 @@ async function failing(
     return { error, events, cooldown, stored: ledgerBytes(folder) };
   }
   assert.fail("the backend was expected to fail");
+}
+
+/** What an adapter throws when it is called on its own, without runWithFallback. */
+async function failure(
+  adapter: Adapter,
+  backend: Backend,
+  input: Partial<GenerateInput> = {},
+): Promise<BackendError> {
+  try {
+    for await (const event of adapter(backend, {
+      messages: [{ role: "user", content: "hi" }],
+      attachments: [],
+      signal: new AbortController().signal,
+      ...input,
+    })) {
+      void event;
+    }
+  } catch (error) {
+    assert.ok(error instanceof BackendError);
+    return error;
+  }
+  assert.fail("the adapter was expected to fail");
 }
 
 /** Checks every place a failure's text ends up. */
@@ -366,6 +402,149 @@ test("a CLI that prints the key or token it runs on fails without it", async () 
   // The host's own GitHub token, which Copilot gets when the backend has no person's login.
   process.env.GH_TOKEN = KEY;
   assertClean(await failing({ ...onPlan, login: undefined }, createCliAdapter(printing)));
+});
+
+/** A CLI that prints the value of one variable it was given, and is given nothing else. */
+const printingItsOwn = (name: string) =>
+  ((_command, _args, options) =>
+    spawn(
+      process.execPath,
+      ["-e", `console.error("429 rate limit for " + process.env.${name}); process.exit(1)`],
+      { ...options, env: { [name]: options.env?.[name] } },
+    )) as SpawnFn;
+
+/**
+ * The variables each CLI documents for signing in, and others that hold its keys. Codex reads a
+ * provider's key from the variable its config names, such as AZURE_OPENAI_KEY.
+ */
+const CLI_SIGN_INS: [AdapterName, string[]][] = [
+  [
+    "claude-cli",
+    [
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_FOUNDRY_API_KEY",
+      "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+      "AWS_BEARER_TOKEN_BEDROCK",
+      "AWS_SECRET_ACCESS_KEY",
+      "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+      "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+      "CLAUDE_CODE_OAUTH_TOKEN",
+    ],
+  ],
+  ["codex", ["AZURE_OPENAI_KEY", "CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY"]],
+  ["copilot", ["COPILOT_GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"]],
+  ["agy", ["GEMINI_API_KEY", "GOOGLE_API_KEY"]],
+];
+
+for (const [adapter, names] of CLI_SIGN_INS) {
+  test(`${adapter}: a sign-in from the backend's env or login is removed`, async () => {
+    await Promise.all(
+      names.flatMap((name) =>
+        (["env", "login"] as const).map(async (from) => {
+          const backend = makeBackend({ id: "c", adapter, [from]: { [name]: KEY } });
+          const outcome = await failing(backend, createCliAdapter(printingItsOwn(name)));
+          assertClean(outcome);
+          assert.match(outcome.error.message, /429 rate limit for \[key\]/, `${name} in ${from}`);
+        }),
+      ),
+    );
+  });
+}
+
+test("a secret a CLI inherits from the host, or gets in its settings, is removed", async () => {
+  process.env.AWS_SECRET_ACCESS_KEY = KEY;
+  const backend = makeBackend({ id: "c", adapter: "claude-cli" });
+  const inherited = await failing(
+    backend,
+    createCliAdapter(printingItsOwn("AWS_SECRET_ACCESS_KEY")),
+  );
+  assertClean(inherited);
+  assert.match(inherited.error.message, /429 rate limit for \[key\]/);
+
+  delete process.env.AWS_SECRET_ACCESS_KEY;
+  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-key-"));
+  folders.push(folder);
+  const printing = ((_command, _args, options) =>
+    spawn(process.execPath, ["-e", `console.error("bad ${KEY}"); process.exit(1)`], {
+      ...options,
+      env: {},
+    })) as SpawnFn;
+  const error = await failure(createCliAdapter(printing), backend, {
+    folder,
+    cliSettings: { claude: { env: { ANTHROPIC_AUTH_TOKEN: KEY, CLAUDE_CODE_MAX_RETRIES: 1 } } },
+  });
+  assertNoKey(error.message, "the error");
+  assert.match(error.message, /bad \[key\]/);
+});
+
+test("folders and addresses a CLI gets are left in its errors", () => {
+  const env = {
+    ANTHROPIC_BASE_URL: "https://example.test/api",
+    CLAUDE_CODE_CLIENT_KEY: "/home/someone/client.pem",
+    CLAUDE_CONFIG_DIR: "/home/someone/.claude",
+    CODEX_HOME: "/home/someone/.codex",
+  };
+  const backend = makeBackend({ id: "c", adapter: "claude-cli", env, login: env });
+  assert.deepEqual(keysInUse(backend, {}).filter(Boolean), []);
+});
+
+/** Names withoutSecrets drops that hold no secret: addresses, folders, switches and constants. */
+const NOT_SECRET = [
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_CONFIG_DIR",
+  "ANTHROPIC_PROFILE",
+  "ANTHROPIC_URL",
+  "ANTHROPIC_VERSION",
+  "CLAUDE_CODE_CLIENT_KEY",
+  "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+  "CLAUDE_CONFIG_DIR",
+];
+
+test("every secret variable the source names is removed from errors", () => {
+  const src = path.join(import.meta.dirname, "..", "src");
+  const names = new Set<string>();
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
+    if (!file.endsWith(".ts")) continue;
+    const text = readFileSync(path.join(src, file), "utf8");
+    for (const [name] of text.matchAll(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g)) names.add(name);
+  }
+  const kept = withoutSecrets(Object.fromEntries([...names].map((name) => [name, KEY])));
+  const secrets = [...names].filter((name) => !(name in kept) && !NOT_SECRET.includes(name));
+  assert.ok(secrets.includes("CODEX_ACCESS_TOKEN"));
+  for (const from of ["env", "login"] as const) {
+    const missed = secrets.filter(
+      (name) => !keysInUse(makeBackend({ id: "c", [from]: { [name]: KEY } }), {}).includes(KEY),
+    );
+    assert.deepEqual(missed, [], "add these to SIGN_IN_ENVS, or to NOT_SECRET here");
+  }
+});
+
+test("an app's own adapter can take the key out before a long reply is cut", async () => {
+  process.env.TEST_KEY = KEY;
+  const backend = makeBackend({ id: "x", adapter: "mine", apiKeyEnv: "TEST_KEY" });
+  // eslint-disable-next-line require-yield
+  const mine: Adapter = async function* (own, input) {
+    const keys = keysInUse(own);
+    try {
+      const response = await fetch("https://example.test", { signal: input.signal });
+      throw errorFromStatus(response.status, redactKeys(await response.text(), keys), "5");
+    } catch (error) {
+      throw redactError(errorFromFetch(error, input.signal), keys);
+    }
+  };
+  // From a key that ends before the cut at 300 characters to one that starts after it.
+  for (let padding = 250; padding <= 305; padding += 5) {
+    answerWith(`${"x".repeat(padding)} ${KEY}`, 429);
+    assertClean(await failing(backend, mine));
+    const error = await failure(mine, backend);
+    assertNoKey(error.message, `the error after ${padding} characters`);
+    assert.deepEqual([error.kind, error.retryAfterMs], ["rate_limit", 5_000]);
+  }
+  globalThis.fetch = (async () => {
+    throw new Error(`proxy refused ${KEY}`);
+  }) as unknown as typeof fetch;
+  assert.equal((await failure(mine, backend)).message, "proxy refused [key]");
 });
 
 test("an app's own adapter that quotes the key is covered by the fallback", async () => {

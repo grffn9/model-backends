@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
-import { keysInUse, redactKeys } from "../redact.ts";
+import { keysInUse, redactKeys, secretsIn } from "../redact.ts";
 import { withoutSecrets } from "../secret-env.ts";
 import { prepareMcp } from "./cli-mcp.ts";
 import type { McpInvocation, PreparedMcp } from "./cli-mcp.ts";
@@ -526,12 +526,19 @@ export function createCliAdapter(
     );
     const command = backend.command ?? backend.adapter;
     const serverEnvs = agent ? (input.mcpServers ?? []).map((server) => server.env ?? {}) : [];
-    const keys = [...keysInUse(backend), ...serverEnvs.flatMap((own) => Object.values(own))];
+    const childVariables = { ...childEnv(backend), ...env, ...mcp.env };
+    const keys = [
+      ...keysInUse(backend),
+      // The host's own secrets too, such as AWS_SECRET_ACCESS_KEY, which a CLI inherits.
+      ...secretsIn(childVariables),
+      ...secretsIn(input.cliSettings?.claude?.env),
+      ...serverEnvs.flatMap((own) => Object.values(own)),
+    ];
     const failed = (output: string, code: number | null) =>
       classifyFailure(redactKeys(output, keys), command, code);
     const child = spawn(command, args, {
       cwd: input.folder || sandboxDir(),
-      env: { ...childEnv(backend), ...env, ...mcp.env },
+      env: childVariables,
       windowsHide: true,
     });
 

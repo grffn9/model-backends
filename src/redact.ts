@@ -10,13 +10,41 @@ const PLACEHOLDER = "[key]";
 /** Anything shorter is a stand-in for a server that needs no key, such as "ollama", and is a word. */
 const SHORTEST_KEY = 8;
 /** The variables that sign a CLI in, whose values it may print. */
-const SIGN_IN_ENVS = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", ...GITHUB_TOKEN_ENVS];
+const SIGN_IN_ENVS: readonly string[] = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CODEX_ACCESS_TOKEN",
+  "CODEX_API_KEY",
+  ...GITHUB_TOKEN_ENVS,
+];
+/**
+ * A name that says its value is a secret. A CLI can be given any variable, and Codex's config can
+ * name any for a provider's key, so the list above can't have them all. CLAUDE_CODE_CLIENT_KEY is
+ * the path of a key file.
+ */
+const SECRET_NAME = /_(TOKEN|SECRET|PASSWORD|PASSPHRASE|(?<!_CLIENT_)KEY)$/i;
 
-/** Every key or token a backend's calls may carry: its own, then any a CLI signs in with. */
+/** The values in a set of variables that sign a CLI in, or whose names say they are secrets. */
+export function secretsIn(variables: unknown): string[] {
+  return Object.entries(variables ?? {}).flatMap(([name, value]) =>
+    typeof value === "string" && (SIGN_IN_ENVS.includes(name) || SECRET_NAME.test(name))
+      ? [value]
+      : [],
+  );
+}
+
+/**
+ * Every key or token a backend's calls may carry: its own, then any a CLI signs in with. Pass
+ * them to redactKeys or redactError.
+ */
 export function keysInUse(backend: Backend, env: Env = process.env): (string | undefined)[] {
   return [
     backend.apiKey ?? (backend.apiKeyEnv ? env[backend.apiKeyEnv] : undefined),
-    ...SIGN_IN_ENVS.flatMap((name) => [backend.login?.[name], backend.env[name], env[name]]),
+    ...secretsIn(backend.login),
+    ...secretsIn(backend.env),
+    ...SIGN_IN_ENVS.map((name) => env[name]),
   ];
 }
 
