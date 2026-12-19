@@ -170,7 +170,8 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * one is there to approve them; it uses the CLI's own setup, as running it there by hand would.
  * Agents print JSON lines, so each step can be shown as it happens (see agent-stream.ts);
  * `json` says the CLI will print them. Claude Code and Codex chats print JSON too, for the usage
- * it carries; they print their answer whole either way. Copilot writes its usage to `usageFile`.
+ * it carries; they print their answer whole either way. A long Antigravity chat prints JSON because
+ * its prompt goes on stdin, and its answer comes in parts. Copilot writes its usage to `usageFile`.
  * `env` is added to the CLI's environment.
  *
  * `unattended` is for an agent run no one reads, such as an automated build. Claude Code then
@@ -320,7 +321,7 @@ export function buildInvocation(
     case "agy": {
       // agy takes its prompt as an argument, which streams a chat's text as it comes. A longer
       // prompt, such as a long conversation, goes on stdin as a stream-json message instead,
-      // which agy accepts only with JSON output, so that chat's answer arrives whole.
+      // which agy accepts only with JSON output; AgentStream reads the text from that as it comes.
       const onStdin = prompt.length > ARG_PROMPT_LIMIT;
       const json = agent || onStdin;
       return {
@@ -538,7 +539,7 @@ export function createCliAdapter(
     input.signal.addEventListener("abort", stop, { once: true });
     if (input.signal.aborted) stop();
 
-    const stream = json ? new AgentStream(backend.adapter, input.folder) : null;
+    const stream = json ? new AgentStream(backend.adapter, input.folder, !agent) : null;
     /** The session's id once it has been reported, reported only for a session that is kept. */
     let reported = sessionId;
     const events = (parsed: StreamEvent[]): OutputEvent[] =>
@@ -550,6 +551,16 @@ export function createCliAdapter(
       });
     let held = "";
     let released = false;
+    /** The text to send now: none until there is too much for it to be a limit message. */
+    const say = (text: string): OutputEvent[] => {
+      if (released) return [{ type: "text", text }];
+      held += text;
+      if (held.length <= HOLD_BACK_CHARS) return [];
+      released = true;
+      return [{ type: "text", text: held }];
+    };
+    const show = (parsed: StreamEvent[]): OutputEvent[] =>
+      events(parsed).flatMap((event) => (event.type === "text" ? say(event.text) : [event]));
     // Usage goes out as it arrives, so a caller that cancels still has what was reported by then.
     let lastUsage: TokenUsage | null = null;
     const earlier = session?.id ? sessionUsage.get(session.id) : undefined;
@@ -565,18 +576,10 @@ export function createCliAdapter(
       for await (const chunk of child.stdout as AsyncIterable<string>) {
         const clean = chunk.replace(ANSI, "");
         if (stream) {
-          yield* events(stream.push(clean));
+          yield* show(stream.push(clean));
           yield* usageEvent(stream.usage);
-          continue;
-        }
-        if (released) {
-          yield { type: "text", text: clean };
-          continue;
-        }
-        held += clean;
-        if (held.length > HOLD_BACK_CHARS) {
-          released = true;
-          yield { type: "text", text: held };
+        } else {
+          yield* say(clean);
         }
       }
       const code = await closed;
@@ -590,15 +593,22 @@ export function createCliAdapter(
       if (timedOut) throw new BackendError("timeout", `${command} timed out`);
       if (spawnError) throw new BackendError("unavailable", `Could not start ${command}`);
       if (outcome) {
-        yield* events(outcome.steps);
-        const { text } = outcome;
-        if (code !== 0 || outcome.fatal || (!text.trim() && outcome.errors.length)) {
-          throw failed(`${outcome.errors.join("\n")}\n${stderr}\n${text}`, code);
+        yield* show(outcome.steps);
+        // Text already sent is an answer, so what it says is no sign of why the run failed.
+        const text = released ? outcome.text : held + outcome.text;
+        const empty = !released && !text.trim();
+        if (code !== 0 || outcome.fatal || (empty && outcome.errors.length)) {
+          const unsent = released ? "" : text;
+          throw failed(`${outcome.errors.join("\n")}\n${stderr}\n${unsent}`, code);
+        }
+        if (released) {
+          if (text) yield { type: "text", text };
+          return;
         }
         if (text.length <= HOLD_BACK_CHARS && RATE_LIMIT.test(text)) {
           throw failed(text, code);
         }
-        if (!text.trim()) throw new BackendError("unavailable", `${command} returned no output`);
+        if (empty) throw new BackendError("unavailable", `${command} returned no output`);
         yield { type: "text", text };
         return;
       }
