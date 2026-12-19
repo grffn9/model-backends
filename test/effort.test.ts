@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyEffort, nearestEffort } from "../src/effort.ts";
+import { applyEffort, callEffort, nearestEffort } from "../src/effort.ts";
 import { makeBackend } from "./helpers.ts";
 
 const claude = makeBackend({ id: "c", efforts: ["low", "medium", "high", "xhigh", "max"] });
@@ -24,4 +24,15 @@ test("an {effort} slot puts the level in the model id instead of a setting", () 
   assert.deepEqual(applyEffort(agy, undefined), { model: "gemini-flash-low" });
   assert.deepEqual(applyEffort(claude, "xhigh"), { model: "test-model", effort: "xhigh" });
   assert.deepEqual(applyEffort(claude, undefined), { model: "test-model" });
+});
+
+test("a call's effort is what was sent, or why there was no level to send", () => {
+  assert.equal(callEffort(claude, "xhigh"), "xhigh");
+  // Sent none, as after the provider turned a level down: it ran at a default we aren't told.
+  assert.equal(callEffort(claude, undefined), "default");
+  assert.equal(callEffort(makeBackend({ id: "n" }), undefined), "no-setting");
+  // A slot always names a level, so a call with none asked for still ran at one.
+  const agy = makeBackend({ id: "a", model: "gemini-flash-{effort}", efforts: ["low", "high"] });
+  assert.equal(callEffort(agy, "high"), "high");
+  assert.equal(callEffort(agy, undefined), "low");
 });

@@ -1,5 +1,5 @@
 import { checkBackend, findCommand, lookupOnce } from "./availability.ts";
-import { nearestEffort } from "./effort.ts";
+import { callEffort, nearestEffort } from "./effort.ts";
 import { modelHeadroom, providerHeadroom } from "./live-usage.ts";
 import type { LiveUsage } from "./live-usage.ts";
 import { keysInUse, redactError, redactKeys } from "./redact.ts";
@@ -8,6 +8,7 @@ import type {
   Account,
   Adapter,
   Backend,
+  Effort,
   FailureKind,
   GenerateInput,
   OutputEvent,
@@ -131,9 +132,9 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
     const started = now();
     let sent = false;
     let usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
+    // Each backend gets the level nearest the one asked for, or none if it takes no setting.
+    const effort = input.effort && nearestEffort(backend, input.effort);
     try {
-      // Each backend gets the level nearest the one asked for, or none if it takes no setting.
-      const effort = input.effort && nearestEffort(backend, input.effort);
       const request = { ...input, effort };
       for await (const event of adapter(backend, request) as AsyncIterable<OutputEvent>) {
         if (event.type === "usage") {
@@ -150,7 +151,7 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
           : new BackendError("unavailable", error instanceof Error ? error.message : "Failed"),
         keys,
       );
-      record(options, backend, sent ? "partial" : failure.kind, usage, now() - started);
+      record(options, backend, effort, sent ? "partial" : failure.kind, usage, now() - started);
       if (failure.kind === "rate_limit") pause(options, backend, failure, now());
       if (!FALLS_BACK.has(failure.kind)) throw failure;
       lastError = failure;
@@ -168,7 +169,7 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
     const usd =
       (usage.inputTokens * backend.price.input + usage.outputTokens * backend.price.output) / 1e6;
     const latencyMs = now() - started;
-    record(options, backend, "ok", usage, latencyMs);
+    record(options, backend, effort, "ok", usage, latencyMs);
     const { inputTokens, outputTokens } = usage;
     yield {
       type: "done",
@@ -203,6 +204,7 @@ function forOtherBackends(input: GenerateInput): GenerateInput {
 function record(
   options: FallbackOptions,
   backend: Backend,
+  effort: Effort | undefined,
   status: string,
   usage: TokenUsage,
   latencyMs: number,
@@ -219,6 +221,7 @@ function record(
     weight: 1,
     latencyMs,
     estimated: false,
+    effort: callEffort(backend, effort),
   });
 }
 

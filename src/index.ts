@@ -1,5 +1,6 @@
 export * from "./types.ts";
-export { applyEffort, nearestEffort, EFFORT_SLOT } from "./effort.ts";
+export { applyEffort, callEffort, nearestEffort, EFFORT_SLOT } from "./effort.ts";
+export type { CallEffort } from "./effort.ts";
 export { ConfigError, loadConnections, parseConnections } from "./config.ts";
 export type { ParseOptions, ParsedConnections } from "./config.ts";
 export { checkBackend, findCommand, lookupOnce } from "./availability.ts";
