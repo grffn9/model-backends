@@ -191,6 +191,9 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  *
  * `mcp` is what prepareMcp made of the servers an agent gets besides its CLI's own. Claude Code
  * and Copilot take a config file and Codex takes settings; a chat ignores it.
+ *
+ * `reply` is the JSON Schema a chat's reply must match, and the file it was written to. Claude Code
+ * takes the schema itself and Codex the file. The other CLIs, and agents, ignore it.
  */
 export function buildInvocation(
   backend: Backend,
@@ -202,6 +205,7 @@ export function buildInvocation(
   usageFile?: string,
   images: string[] = [],
   mcp: McpInvocation = {},
+  reply?: { schema: Record<string, unknown>; file?: string },
 ): {
   args: string[];
   stdin?: string;
@@ -215,6 +219,7 @@ export function buildInvocation(
   const kept = agent ? session : undefined;
   const resume = kept?.id;
   const mcpFile = agent ? mcp.configFile : undefined;
+  const format = agent ? undefined : reply;
   /** The id a CLI that takes one is started or carried on under. */
   const named = kept ? (resume ?? randomUUID()) : undefined;
   switch (backend.adapter) {
@@ -257,6 +262,7 @@ export function buildInvocation(
                 "--strict-mcp-config",
                 "--disable-slash-commands",
               ]),
+          ...(format ? ["--json-schema", JSON.stringify(format.schema)] : []),
           ...(lean
             ? [
                 "--exclude-dynamic-system-prompt-sections",
@@ -309,6 +315,7 @@ export function buildInvocation(
           "--skip-git-repo-check",
           // Unless the session is kept, keeps these runs out of the user's own session list.
           ...(kept ? [] : ["--ephemeral"]),
+          ...(format?.file ? ["--output-schema", format.file] : []),
           // --image takes every argument that follows it, so = keeps each to its own path.
           ...images.map((image) => `--image=${image}`),
           ...(resume ? [resume] : ["--color", "never"]),
@@ -358,6 +365,11 @@ function sandboxDir(): string {
 /** A new file for one of a prompt's images, in the sandbox folder. */
 function imageFilePath(image: Attachment): string {
   return path.join(sandboxDir(), `${randomUUID()}.${CODEX_IMAGES[image.mime]}`);
+}
+
+/** A new file for the JSON Schema of one reply, in the sandbox folder. */
+function schemaFilePath(): string {
+  return path.join(sandboxDir(), `${randomUUID()}.schema.json`);
 }
 
 /** A new file for Copilot to write one run's usage to, outside the folder it works in. */
@@ -474,6 +486,7 @@ export function createCliAdapter(
     input: GenerateInput,
     images: string[],
     mcp: PreparedMcp,
+    schemaFile?: string,
   ): AsyncGenerator<OutputEvent> {
     const agent = Boolean(input.folder);
     const usageFile = backend.adapter === "copilot" ? usageFilePath() : undefined;
@@ -498,6 +511,7 @@ export function createCliAdapter(
       usageFile,
       images,
       mcp,
+      input.replySchema && { schema: input.replySchema, file: schemaFile },
     );
     const command = backend.command ?? backend.adapter;
     const serverEnvs = agent ? (input.mcpServers ?? []).map((server) => server.env ?? {}) : [];
@@ -633,6 +647,11 @@ export function createCliAdapter(
       }
     }
     const images: string[] = [];
+    // Codex reads a reply's schema only from a file.
+    const schemaFile =
+      backend.adapter === "codex" && input.replySchema && !input.folder
+        ? schemaFilePath()
+        : undefined;
     // A chat stays tool-free, so it never gets a server.
     const mcp = prepareMcp(
       backend,
@@ -647,10 +666,14 @@ export function createCliAdapter(
         // Readable only by this user, since the temp folder is shared on Linux.
         writeFileSync(file, Buffer.from(image.data, "base64"), { mode: 0o600 });
       }
-      yield* run(backend, input, images, mcp);
+      if (schemaFile) {
+        writeFileSync(schemaFile, JSON.stringify(input.replySchema), { mode: 0o600 });
+      }
+      yield* run(backend, input, images, mcp, schemaFile);
     } finally {
       mcp.remove();
       for (const image of images) rmSync(image, { force: true });
+      if (schemaFile) rmSync(schemaFile, { force: true });
     }
   };
 }

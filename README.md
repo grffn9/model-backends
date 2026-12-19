@@ -86,6 +86,19 @@ On macOS, `LiveUsage` reads Claude Code's sign-in from the login keychain with A
 
 The Claude, Gemini and OpenAI-compatible adapters send attachments with the prompt. Of the CLIs, only Codex takes any: PNG, JPEG, GIF and WebP images, each written to the sandbox folder for `codex exec --image` and deleted when the run ends. A CLI given anything else fails as `unavailable` before it starts, so `runWithFallback` moves on to the next backend.
 
+## Reply schemas
+
+Pass `replySchema`, a JSON Schema, to have a chat's reply hold to it, so your parser can read it. The reply still arrives as text. Agent runs, Copilot, Antigravity and Gemini ignore it, so keep describing the format in the prompt.
+
+| Backend           | How it gets the schema                                                                                          |
+| ----------------- | --------------------------------------------------------------------------------------------------------------- |
+| Claude Code       | `--json-schema`. The reply is the result's `structured_output`, or its text when it has none.                   |
+| Codex             | `--output-schema` with a temp file in the sandbox folder, removed when the run ends.                            |
+| Anthropic API     | `output_config.format`.                                                                                         |
+| OpenAI-compatible | `response_format` with `type: "json_schema"` and `strict: true`. Some hosts and models refuse it with an error. |
+
+Each provider takes only part of JSON Schema. One schema fits them all when its top level is an object rather than a union, every property is in `required` (use `null` for one that may be missing), every object has `additionalProperties: false`, and it sets no lengths or ranges. A backend that can't take a schema fails with the provider's message, so `runWithFallback` goes on to the next one; leave `replySchema` out to ask the same one again.
+
 ## MCP servers
 
 Pass `mcpServers` with `folder` to give an agent run stdio MCP servers besides the ones its CLI loads itself. Nothing is written to the folder or to the CLI's settings, a server's `env` values never go on a command line, and the secrets this package keeps from CLIs, or signs them in with, don't reach the servers. Chats never get any.

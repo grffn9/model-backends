@@ -57,6 +57,18 @@ test("Claude Code's stream-json shows each tool call and ends with its result", 
   assert.equal(fatal, false);
 });
 
+test("Claude Code's structured output is the answer, over what it says around it", () => {
+  const result = (extra: Record<string, unknown>) =>
+    `${JSON.stringify({ type: "result", subtype: "success", result: "Here it is.", ...extra })}\n`;
+  const reply = { goal: "Add stops", question: null };
+  assert.deepEqual(
+    JSON.parse(parse("claude-cli", result({ structured_output: reply })).text),
+    reply,
+  );
+  // It leaves the field out when it has none, such as when Claude declined.
+  assert.equal(parse("claude-cli", result({})).text, "Here it is.");
+});
+
 test("Antigravity's stream-json shows each tool once and joins the streamed answer", () => {
   const { steps, text } = parse("agy", sample("agy.jsonl"));
   assert.deepEqual(summaries(steps), ["Wrote hello.txt", "Ran `git status --short`"]);

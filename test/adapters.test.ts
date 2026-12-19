@@ -602,6 +602,84 @@ test("Codex's image files are deleted when the run fails, is cancelled or can't 
   }
 });
 
+const REPLY_SCHEMA = {
+  type: "object",
+  properties: { goal: { type: "string", description: 'What "done" means' } },
+  required: ["goal"],
+  additionalProperties: false,
+};
+
+test("a chat's reply schema goes to Claude Code inline, and to no CLI that can't take one", () => {
+  const args = (adapter: string, agent = false) =>
+    buildInvocation(
+      makeBackend({ id: "c", adapter }),
+      "hi",
+      undefined,
+      agent,
+      undefined,
+      undefined,
+      undefined,
+      [],
+      {},
+      { schema: REPLY_SCHEMA, file: "/tmp/schema.json" },
+    ).args;
+  const claude = args("claude-cli");
+  assert.deepEqual(JSON.parse(claude[claude.indexOf("--json-schema") + 1] as string), REPLY_SCHEMA);
+  const codex = args("codex");
+  assert.equal(codex[codex.indexOf("--output-schema") + 1], "/tmp/schema.json");
+  assert.equal(codex.at(-1), "-");
+  for (const other of [
+    args("copilot"),
+    args("agy"),
+    args("claude-cli", true),
+    args("codex", true),
+  ]) {
+    assert.ok(!other.some((arg) => /schema/.test(arg)));
+  }
+  const plain = buildInvocation(makeBackend({ id: "c", adapter: "claude-cli" }), "hi").args;
+  assert.ok(!plain.includes("--json-schema"));
+});
+
+/** Stands in for Codex: answers with the schema file it was given, and records the file's path. */
+function schemaCodex(then = "") {
+  const files: string[] = [];
+  const script = `const fs = require("node:fs");
+    const text = fs.readFileSync(process.argv[1], "utf8");
+    console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }));
+    console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }));
+    ${then}`;
+  const spawnFn = ((_command, args, options) => {
+    files.push(args[args.indexOf("--output-schema") + 1] as string);
+    return spawn(process.execPath, ["-e", script, files.at(-1) as string], options);
+  }) as SpawnFn;
+  return { spawnFn, files };
+}
+
+test("Codex reads a reply schema from a file in the sandbox, gone however the run ends", async () => {
+  const request = input({ replySchema: REPLY_SCHEMA });
+  const answering = schemaCodex();
+  const events = await drain(createCliAdapter(answering.spawnFn), codex, request);
+  assert.deepEqual(JSON.parse(textOf(events)), REPLY_SCHEMA);
+
+  const failing = schemaCodex("process.exitCode = 1;");
+  await assert.rejects(drain(createCliAdapter(failing.spawnFn), codex, request));
+
+  const hanging = schemaCodex("setInterval(() => {}, 1000);");
+  const controller = new AbortController();
+  await assert.rejects(async () => {
+    const cancelled = { ...request, signal: controller.signal };
+    for await (const event of createCliAdapter(hanging.spawnFn)(codex, cancelled)) {
+      if (event.type === "usage") controller.abort();
+    }
+  });
+
+  for (const { files } of [answering, failing, hanging]) {
+    assert.equal(files.length, 1);
+    assert.equal(path.basename(path.dirname(files[0] as string)), "model-backends-sandbox");
+    assert.ok(!existsSync(files[0] as string));
+  }
+});
+
 test("an image sent to Codex with no text still has a prompt, since Codex refuses an empty one", async () => {
   const request = input({ messages: [{ role: "user", content: " " }], attachments: [PNG] });
   const events = await drain(createCliAdapter(fakeCodex().spawnFn), codex, request);
@@ -723,6 +801,34 @@ test("OpenAI-compatible adapter sends reasoning_effort only when there is one", 
   await drain(openaiAdapter, backend);
   assert.equal(bodies[0]?.reasoning_effort, "max");
   assert.equal("reasoning_effort" in (bodies[1] ?? {}), false);
+});
+
+test("OpenAI-compatible adapter asks for a strict JSON schema only when given one", async () => {
+  process.env.TEST_KEY = "key";
+  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"{}"}}]}']));
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  await drain(openaiAdapter, backend, input({ replySchema: REPLY_SCHEMA }));
+  await drain(openaiAdapter, backend);
+  assert.deepEqual(bodies[0]?.response_format, {
+    type: "json_schema",
+    json_schema: { name: "reply", strict: true, schema: REPLY_SCHEMA },
+  });
+  assert.equal("response_format" in (bodies[1] ?? {}), false);
+});
+
+test("a refusal in place of a structured reply is a refusal, not an empty answer", async () => {
+  process.env.TEST_KEY = "key";
+  recordBodies(() =>
+    sseResponse([
+      '{"choices":[{"delta":{"refusal":"I can\'t"}}]}',
+      '{"choices":[{"delta":{"refusal":" help."}}]}',
+      '{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}',
+      "[DONE]",
+    ]),
+  );
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const events = await drainFailing(openaiAdapter, backend, "refused");
+  assert.deepEqual(events, [{ type: "usage", inputTokens: 3, outputTokens: 2 }]);
 });
 
 test("Gemini adapter sends the effort as a thinking level", async () => {
@@ -1014,6 +1120,23 @@ test("Claude adapter thinks at the chosen effort, and at the model default witho
   assert.deepEqual(bodies[0]?.thinking, { type: "adaptive" });
   // Models without effort levels, such as Haiku 4.5, take neither setting.
   assert.equal(bodies[1]?.output_config, undefined);
+  assert.equal(bodies[1]?.thinking, undefined);
+});
+
+test("Claude adapter sends a reply schema as its output format, with or without an effort", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const bodies: Record<string, unknown>[] = [];
+  fakeClaudeApi(200, bodies);
+  const format = { type: "json_schema", schema: REPLY_SCHEMA };
+
+  await drain(
+    anthropicAdapter,
+    claudeBackend,
+    input({ effort: "medium", replySchema: REPLY_SCHEMA }),
+  );
+  await drain(anthropicAdapter, claudeBackend, input({ replySchema: REPLY_SCHEMA }));
+  assert.deepEqual(bodies[0]?.output_config, { effort: "medium", format });
+  assert.deepEqual(bodies[1]?.output_config, { format });
   assert.equal(bodies[1]?.thinking, undefined);
 });
 

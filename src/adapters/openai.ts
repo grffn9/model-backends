@@ -6,7 +6,7 @@ import type { Adapter, GenerateInput } from "../types.ts";
 import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
 
 interface StreamChunk {
-  choices?: { delta?: { content?: string | null } }[];
+  choices?: { delta?: { content?: string | null; refusal?: string | null } }[];
   usage?: { prompt_tokens?: number; completion_tokens?: number } | null;
   error?: { message?: string };
 }
@@ -58,6 +58,14 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
         stream: true,
         stream_options: { include_usage: true },
         ...(effort ? { reasoning_effort: effort } : {}),
+        ...(input.replySchema
+          ? {
+              response_format: {
+                type: "json_schema",
+                json_schema: { name: "reply", strict: true, schema: input.replySchema },
+              },
+            }
+          : {}),
         ...(input.maxOutputTokens ? { max_tokens: input.maxOutputTokens } : {}),
       }),
       signal: input.signal,
@@ -70,6 +78,7 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       );
     }
 
+    let refused = false;
     for await (const payload of readSse(response.body)) {
       if (payload === "[DONE]") break;
       let chunk: StreamChunk;
@@ -81,7 +90,8 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       if (chunk.error) {
         throw new BackendError("unavailable", chunk.error.message ?? "Stream error");
       }
-      const text = chunk.choices?.[0]?.delta?.content;
+      const { content: text, refusal } = chunk.choices?.[0]?.delta ?? {};
+      if (refusal) refused = true;
       if (text) yield { type: "text", text };
       if (chunk.usage) {
         yield {
@@ -91,6 +101,8 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
         };
       }
     }
+    // With a reply schema, OpenAI sends a refusal apart from the reply, which is then empty.
+    if (refused) throw new BackendError("refused", `${backend.label} declined this request`);
   } catch (error) {
     throw redactError(errorFromFetch(error, input.signal), keys);
   }
