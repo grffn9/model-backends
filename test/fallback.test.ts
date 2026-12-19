@@ -168,6 +168,32 @@ test("a requested effort is clamped to each backend's own levels", async () => {
   assert.deepEqual(seen, ["high", undefined]);
 });
 
+test("each call is recorded with the effort its own backend ran at", async () => {
+  const ledger = new UsageLedger(":memory:");
+  const { adapters } = scripted({
+    a: fails(new BackendError("unavailable", "down")),
+    b: fails(new BackendError("unavailable", "down")),
+    c: replies("ok"),
+  });
+  const backends = [
+    makeBackend({ id: "a", efforts: ["low", "high"] }),
+    makeBackend({ id: "b" }),
+    makeBackend({ id: "c", efforts: ["low", "medium"] }),
+  ];
+  const messages = [{ role: "user" as const, content: "hi" }];
+  await run({ backends, adapters, ledger, input: { messages, attachments: [], effort: "max" } });
+  await run({ backends: backends.slice(2), adapters, ledger });
+  assert.deepEqual(
+    ledger.recent().map((call) => [call.backend, call.effort]),
+    [
+      ["c", "default"],
+      ["c", "medium"],
+      ["b", "no-setting"],
+      ["a", "high"],
+    ],
+  );
+});
+
 test("usage is priced and recorded without the prompt", async () => {
   const ledger = new UsageLedger(":memory:");
   const adapter: Adapter = async function* () {

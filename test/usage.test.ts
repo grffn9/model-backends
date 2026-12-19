@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { UsageLedger, windowStart } from "../src/usage.ts";
 import type { CallRecord } from "../src/usage.ts";
 import { makeAccount } from "./helpers.ts";
@@ -189,6 +192,96 @@ test("a job's usage sums by stage, from reported calls only, counting the ones t
   );
   assert.deepEqual(ledger.jobUsage([]), []);
   ledger.close();
+});
+
+test("a call's effort is kept, and one recorded without it has none", () => {
+  const ledger = new UsageLedger(":memory:");
+  ledger.record(call({ effort: "xhigh" }));
+  ledger.record(call({ effort: "default" }));
+  ledger.record(call({ effort: "no-setting" }));
+  ledger.record(call());
+  const calls = ledger.recent();
+  assert.deepEqual(calls[0], call());
+  assert.deepEqual(
+    calls.map((each) => each.effort),
+    [undefined, "no-setting", "default", "xhigh"],
+  );
+  ledger.close();
+});
+
+/** A ledger as 0.11.0, the last version without efforts, left it. */
+function ledgerWithoutEffort(file: string): DatabaseSync {
+  new UsageLedger(file).close();
+  const old = new DatabaseSync(file, { timeout: 5_000 });
+  old.exec("ALTER TABLE calls DROP COLUMN effort");
+  return old;
+}
+
+/** How 0.11.0 adds a call: it names its columns, and knows nothing of effort. */
+const OLD_INSERT = `INSERT INTO calls (ts, account, backend, task, status, input_tokens,
+  output_tokens, usd, weight, latency_ms, estimated, cached_input_tokens, cache_write_tokens,
+  reasoning_tokens, cost_usd, credits, job, stage)
+  VALUES (?, 'main', 'b', 'chat', 'ok', 10, 20, 0, 1, 5, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL)`;
+
+test("an older version can go on using a ledger that gained efforts", () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-ledger-"));
+  const file = path.join(folder, "usage.db");
+  try {
+    const old = ledgerWithoutEffort(file);
+    old.prepare(OLD_INSERT).run(NOW);
+    const ledger = new UsageLedger(file);
+    ledger.record(call({ effort: "high" }));
+    old.prepare(OLD_INSERT).run(NOW);
+    old.close();
+    const calls = ledger.recent();
+    ledger.close();
+    assert.deepEqual(calls, [call(), call({ effort: "high" }), call()]);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("processes that open an old ledger at once all upgrade it and keep every call", async () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-ledger-"));
+  const file = path.join(folder, "usage.db");
+  try {
+    const old = ledgerWithoutEffort(file);
+    old.prepare(OLD_INSERT).run(NOW);
+    const script = path.join(folder, "open.mjs");
+    const usage = pathToFileURL(path.join(import.meta.dirname, "..", "src", "usage.ts")).href;
+    writeFileSync(
+      script,
+      `import { UsageLedger } from ${JSON.stringify(usage)};
+       process.stdout.write("ready");
+       process.stdin.once("data", () => {
+         const ledger = new UsageLedger(process.argv[2]);
+         ledger.record(${JSON.stringify(call({ effort: "low" }))});
+         ledger.close();
+         process.exit();
+       });`,
+    );
+    const children = [1, 2, 3, 4].map(() => {
+      const child = spawn(process.execPath, [script, file]);
+      let errors = "";
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (errors += chunk));
+      return { child, exit: once(child, "close").then(([code]) => ({ code, errors })) };
+    });
+    await Promise.all(children.map(({ child }) => once(child.stdout, "data")));
+    // Held until every process is trying, so they all find the column missing.
+    old.exec("BEGIN IMMEDIATE");
+    for (const { child } of children) child.stdin.write("go");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    old.exec("COMMIT");
+    old.close();
+    const results = await Promise.all(children.map(({ exit }) => exit));
+    const ledger = new UsageLedger(file);
+    const efforts = ledger.recent().map((each) => each.effort);
+    ledger.close();
+    for (const { code, errors } of results) assert.equal(code, 0, errors);
+    assert.deepEqual(efforts, ["low", "low", "low", "low", undefined]);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 test("a ledger from before the details gains them and keeps its calls", () => {

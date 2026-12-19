@@ -1,6 +1,13 @@
 import { EFFORTS } from "./types.ts";
 import type { Backend, Effort } from "./types.ts";
 
+/**
+ * The effort a call ran at: the level it was sent with; "default" when its model has levels but
+ * was sent none, so it ran at a default the provider doesn't name; or "no-setting" when its model
+ * has no effort setting.
+ */
+export type CallEffort = Effort | "default" | "no-setting";
+
 /** Where a model id names its effort level, as in agy's "gemini-3.8-flash-{effort}". */
 export const EFFORT_SLOT = "{effort}";
 
@@ -32,4 +39,13 @@ export function applyEffort(
   }
   const level = effort ?? (nearestEffort(backend, "low") as Effort);
   return { model: backend.model.replaceAll(EFFORT_SLOT, level) };
+}
+
+/** What to record as a call's effort, from the effort its adapter was given (see CallEffort). */
+export function callEffort(backend: Backend, sent: Effort | undefined): CallEffort {
+  if (sent) return sent;
+  if (!backend.efforts.length) return "no-setting";
+  // A slot always names a level: applyEffort fills it with this one when none is asked for.
+  if (backend.model.includes(EFFORT_SLOT)) return nearestEffort(backend, "low") as Effort;
+  return "default";
 }

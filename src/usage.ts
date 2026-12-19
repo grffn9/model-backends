@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { CallEffort } from "./effort.ts";
 import type { Account, AccountHeadroom, LimitUsage, LimitWindow } from "./types.ts";
 
 const ROLLING_MS: Record<Exclude<LimitWindow, "month">, number> = {
@@ -10,6 +11,9 @@ const ROLLING_MS: Record<Exclude<LimitWindow, "month">, number> = {
   day: 86_400_000,
   week: 604_800_000,
 };
+
+/** How long to wait for another process that is writing to the same file. */
+const BUSY_MS = 5_000;
 
 /** Calls that consumed quota. Failed calls with no output are logged but not counted. */
 const COUNTED = "('ok','partial')";
@@ -44,6 +48,11 @@ export interface CallRecord {
    */
   job?: string;
   stage?: string;
+  /**
+   * The effort the call ran at, from callEffort. Record what the adapter was given, not what was
+   * first asked for. Unset when it wasn't recorded, as for calls made before 0.12.0.
+   */
+  effort?: CallEffort;
 }
 
 /** One stage of one job: what its calls reported, summed. */
@@ -73,6 +82,7 @@ const ADDED_COLUMNS: [string, string][] = [
   ["credits", "REAL"],
   ["job", "TEXT"],
   ["stage", "TEXT"],
+  ["effort", "TEXT"],
 ];
 
 interface CallRow extends Omit<
@@ -85,6 +95,7 @@ interface CallRow extends Omit<
   | "credits"
   | "job"
   | "stage"
+  | "effort"
 > {
   estimated: number;
   cachedInputTokens: number | null;
@@ -94,6 +105,7 @@ interface CallRow extends Omit<
   credits: number | null;
   job: string | null;
   stage: string | null;
+  effort: CallEffort | null;
 }
 
 const OPTIONAL = [
@@ -104,6 +116,7 @@ const OPTIONAL = [
   "credits",
   "job",
   "stage",
+  "effort",
 ] as const;
 
 function fromRow(row: CallRow): CallRecord {
@@ -145,7 +158,7 @@ export class UsageLedger {
 
   constructor(file: string) {
     if (file !== ":memory:") mkdirSync(path.dirname(file), { recursive: true });
-    this.db = new DatabaseSync(file);
+    this.db = new DatabaseSync(file, { timeout: BUSY_MS });
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS calls (
         id INTEGER PRIMARY KEY,
@@ -173,15 +186,35 @@ export class UsageLedger {
         reason TEXT NOT NULL
       );
     `);
+    if (this.missingColumns().length) this.addMissingColumns();
+    this.db.exec("CREATE INDEX IF NOT EXISTS calls_job ON calls (job, stage)");
+  }
+
+  private missingColumns(): [string, string][] {
     const columns = new Set(
       (this.db.prepare("PRAGMA table_info(calls)").all() as { name: string }[]).map(
         (column) => column.name,
       ),
     );
-    for (const [name, type] of ADDED_COLUMNS) {
-      if (!columns.has(name)) this.db.exec(`ALTER TABLE calls ADD COLUMN ${name} ${type}`);
+    return ADDED_COLUMNS.filter(([name]) => !columns.has(name));
+  }
+
+  /**
+   * Upgrades the table in place. The columns can be null, so an older version can still use the
+   * file. The write lock comes before the check, so of two processes upgrading it at once, the
+   * second sees what the first added.
+   */
+  private addMissingColumns(): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const [name, type] of this.missingColumns()) {
+        this.db.exec(`ALTER TABLE calls ADD COLUMN ${name} ${type}`);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
-    this.db.exec("CREATE INDEX IF NOT EXISTS calls_job ON calls (job, stage)");
   }
 
   record(call: CallRecord): void {
@@ -190,8 +223,8 @@ export class UsageLedger {
         `INSERT INTO calls
           (ts, account, backend, task, status, input_tokens, output_tokens, usd, weight,
            latency_ms, estimated, cached_input_tokens, cache_write_tokens, reasoning_tokens,
-           cost_usd, credits, job, stage)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           cost_usd, credits, job, stage, effort)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         call.ts,
@@ -212,6 +245,7 @@ export class UsageLedger {
         call.credits ?? null,
         call.job ?? null,
         call.stage ?? null,
+        call.effort ?? null,
       );
   }
 
@@ -296,7 +330,8 @@ export class UsageLedger {
         `SELECT ts, account, backend, task, status, input_tokens AS inputTokens,
                 output_tokens AS outputTokens, usd, weight, latency_ms AS latencyMs, estimated,
                 cached_input_tokens AS cachedInputTokens, cache_write_tokens AS cacheWriteTokens,
-                reasoning_tokens AS reasoningTokens, cost_usd AS costUsd, credits, job, stage
+                reasoning_tokens AS reasoningTokens, cost_usd AS costUsd, credits, job, stage,
+                effort
          FROM calls ORDER BY id DESC LIMIT ?`,
       )
       .all(limit) as unknown as CallRow[];
