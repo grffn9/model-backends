@@ -320,7 +320,11 @@ function claudeParser(folder?: string): LineParser {
         const message = str(event.result) || str(event.subtype) || "Claude Code reported an error";
         return [...usage, { type: "error", message: `${message}${status}`, fatal: true }];
       }
-      return [...usage, { type: "result", text: str(event.result) }];
+      // With a reply schema, the answer is the structured output; `result` may only talk about it.
+      const text = isObject(event.structured_output)
+        ? JSON.stringify(event.structured_output)
+        : str(event.result);
+      return [...usage, { type: "result", text }];
     }
     return [];
   };

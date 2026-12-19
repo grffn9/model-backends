@@ -162,9 +162,13 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
     throw new BackendError("bad_request", `Claude does not accept ${effort} effort`);
   }
   // Models without effort levels, such as Haiku 4.5, take neither adaptive thinking nor effort.
-  const thinking = effort
-    ? { thinking: { type: "adaptive" as const }, output_config: { effort } }
-    : {};
+  const thinking = effort ? { thinking: { type: "adaptive" as const } } : {};
+  const outputConfig = {
+    ...(effort ? { effort } : {}),
+    ...(input.replySchema
+      ? { format: { type: "json_schema" as const, schema: input.replySchema } }
+      : {}),
+  };
 
   try {
     const stream = client.beta.messages.stream(
@@ -172,6 +176,7 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
         model,
         max_tokens: input.maxOutputTokens ?? 64_000,
         ...thinking,
+        ...(Object.keys(outputConfig).length ? { output_config: outputConfig } : {}),
         ...(input.instructions?.trim() ? { system: input.instructions.trim() } : {}),
         messages: buildMessages(input),
         ...(HAS_SERVER_FALLBACK.test(model)

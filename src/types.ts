@@ -134,6 +134,15 @@ export interface GenerateInput {
   effort?: Effort;
   signal: AbortSignal;
   maxOutputTokens?: number;
+  /**
+   * Chats only: a JSON Schema the reply must match, so it can be parsed. Claude Code, Codex and
+   * the Anthropic and OpenAI-compatible APIs hold the reply to it; the others ignore it, so the
+   * prompt should still describe the format. Providers take only part of JSON Schema: to fit them
+   * all, make the top level an object rather than a union, list every property in `required` (one
+   * that may be missing takes null instead) and set `additionalProperties: false` on every object.
+   * A provider or model that can't take the schema fails the call rather than ignoring it.
+   */
+  replySchema?: Record<string, unknown>;
   /** Gemini only: ask for images as well as text. */
   images?: boolean;
   /**

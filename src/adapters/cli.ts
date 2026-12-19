@@ -202,6 +202,9 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  *
  * `mcp` is what prepareMcp made of the servers an agent gets besides its CLI's own. Claude Code
  * and Copilot take a config file and Codex takes settings; a chat ignores it, and `settings` too.
+ *
+ * `reply` is the JSON Schema a chat's reply must match, and the file it was written to. Claude Code
+ * takes the schema itself and Codex the file. The other CLIs, and agents, ignore it.
  */
 export function buildInvocation(
   backend: Backend,
@@ -214,6 +217,7 @@ export function buildInvocation(
   images: string[] = [],
   mcp: McpInvocation = {},
   settings: SettingsInvocation = {},
+  reply?: { schema: Record<string, unknown>; file?: string },
 ): {
   args: string[];
   stdin?: string;
@@ -227,6 +231,7 @@ export function buildInvocation(
   const kept = agent ? session : undefined;
   const resume = kept?.id;
   const mcpFile = agent ? mcp.configFile : undefined;
+  const format = agent ? undefined : reply;
   /** The id a CLI that takes one is started or carried on under. */
   const named = kept ? (resume ?? randomUUID()) : undefined;
   switch (backend.adapter) {
@@ -272,6 +277,7 @@ export function buildInvocation(
                 "--strict-mcp-config",
                 "--disable-slash-commands",
               ]),
+          ...(format ? ["--json-schema", JSON.stringify(format.schema)] : []),
           ...(lean ? ["--exclude-dynamic-system-prompt-sections"] : []),
           ...(claudeSettings ? ["--settings", claudeSettings] : []),
           ...(lean ? ["--strict-mcp-config"] : []),
@@ -323,6 +329,7 @@ export function buildInvocation(
           "--skip-git-repo-check",
           // Unless the session is kept, keeps these runs out of the user's own session list.
           ...(kept ? [] : ["--ephemeral"]),
+          ...(format?.file ? ["--output-schema", format.file] : []),
           // --image takes every argument that follows it, so = keeps each to its own path.
           ...images.map((image) => `--image=${image}`),
           ...(resume ? [resume] : ["--color", "never"]),
@@ -489,6 +496,7 @@ export function createCliAdapter(
     images: string[],
     mcp: PreparedMcp,
     settings: SettingsInvocation,
+    schemaFile?: string,
   ): AsyncGenerator<OutputEvent> {
     const agent = Boolean(input.folder);
     const usageFile = backend.adapter === "copilot" ? usageFilePath() : undefined;
@@ -514,6 +522,7 @@ export function createCliAdapter(
       images,
       mcp,
       settings,
+      input.replySchema && { schema: input.replySchema, file: schemaFile },
     );
     const command = backend.command ?? backend.adapter;
     const serverEnvs = agent ? (input.mcpServers ?? []).map((server) => server.env ?? {}) : [];
@@ -657,6 +666,7 @@ export function createCliAdapter(
       input.folder ?? "",
     );
     let settingsFile: PrivateFile | undefined;
+    let schemaFile: PrivateFile | undefined;
     try {
       for (const image of input.attachments) {
         const file = imageFilePath(image);
@@ -674,10 +684,15 @@ export function createCliAdapter(
         });
       }
       const settings = { claudeFile: settingsFile?.file, codex: input.cliSettings?.codex };
-      yield* run(backend, input, images, mcp, settings);
+      if (backend.adapter === "codex" && input.replySchema && !input.folder) {
+        // Codex reads a schema only from a file.
+        schemaFile = writePrivateJson("schema", input.replySchema);
+      }
+      yield* run(backend, input, images, mcp, settings, schemaFile?.file);
     } finally {
       mcp.remove();
       settingsFile?.remove();
+      schemaFile?.remove();
       for (const image of images) rmSync(image, { force: true });
     }
   };
