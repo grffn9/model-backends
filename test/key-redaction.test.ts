@@ -19,9 +19,17 @@ import {
   redactError,
   redactKeys,
 } from "../src/index.ts";
+import { secretsOf } from "../src/redact.ts";
 import { withoutSecrets } from "../src/secret-env.ts";
 import { BackendError } from "../src/types.ts";
-import type { Adapter, AdapterName, Backend, FailureKind, GenerateInput } from "../src/types.ts";
+import type {
+  Adapter,
+  AdapterName,
+  Backend,
+  FailureKind,
+  GenerateInput,
+  McpServer,
+} from "../src/types.ts";
 import { copilotCliLogin } from "../src/user-logins.ts";
 import { UsageLedger } from "../src/usage.ts";
 import {
@@ -477,6 +485,94 @@ test("a secret a CLI inherits from the host, or gets in its settings, is removed
   assertNoKey(error.message, "the error");
   assert.match(error.message, /bad \[key\]/);
 });
+
+/** How a server's command line reads in an error. */
+function commandLine(command: string, ...args: string[]): string {
+  const server: McpServer = { name: "notes", command, args };
+  return redactKeys([command, ...args].join(" "), secretsOf(server));
+}
+
+test("a token on an MCP server's command line is found however it is given", () => {
+  const lines: [string[], string][] = [
+    [["npx", "-y", "notes-mcp", "--token", KEY], "npx -y notes-mcp --token [key]"],
+    [["npx", "notes-mcp", `--api-key=${KEY}`], "npx notes-mcp --api-key=[key]"],
+    [["notes", "-apiKey", "correct horse battery"], "notes -apiKey [key]"],
+    [["notes", "--password=correct horse battery"], "notes --password=[key]"],
+    [["docker", "run", "-e", `GITHUB_PAT=${KEY}`, "img"], "docker run -e GITHUB_PAT=[key] img"],
+    [["docker", "run", "--env=STAGE=letmein-please"], "docker run --env=STAGE=[key]"],
+    [
+      ["npx", "mcp-remote", "https://a.test/mcp", "--header", `X-Mine: ${KEY}`],
+      "npx mcp-remote https://a.test/mcp --header [key]",
+    ],
+    [
+      ["npx", "mcp-remote", `https://a.test/mcp?api_key=${KEY}&v=2`],
+      "npx mcp-remote https://a.test/mcp?api_key=[key]&v=2",
+    ],
+    [
+      ["npx", "mcp-remote", "https://a.test/s/Ab3dEf6hIj9kLm2n/mcp"],
+      "npx mcp-remote https://a.test/s/[key]/mcp",
+    ],
+    [
+      ["pg-mcp", "postgresql://me:letmein-please@db.test:5432/app"],
+      "pg-mcp postgresql://me:[key]@db.test:5432/app",
+    ],
+    [["pg-mcp", "host=db.test password=letmein-please"], "pg-mcp host=db.test password=[key]"],
+    [["notes", `{"notes":{"apiKey":"${KEY}"}}`], 'notes {"notes":{"apiKey":"[key]"}}'],
+    [["notes", "sk-ant-Ab3dEf6hIj9kLm2n"], "notes [key]"],
+    [["sh", "-c", `npx notes-mcp --token '${KEY}'`], "sh -c npx notes-mcp --token '[key]'"],
+    [[`npx notes-mcp --token ${KEY}`], "npx notes-mcp --token [key]"],
+  ];
+  for (const [[command = "", ...args], expected] of lines) {
+    assert.equal(commandLine(command, ...args), expected);
+  }
+});
+
+test("the parts of a header or address a CLI may quote alone are found too", () => {
+  const server = (...args: string[]) => secretsOf({ name: "notes", command: "npx", args });
+  const header = server("--header", `Authorization: Bearer ${KEY}`);
+  assert.equal(redactKeys(`401 for Bearer ${KEY}`, header), "401 for Bearer [key]");
+  const basic = server("-u", "someone:letmein-please");
+  assert.equal(redactKeys("letmein-please is wrong", basic), "[key] is wrong");
+  const address = server("postgresql://me:let%40me%2Fin-please@db.test/app");
+  assert.equal(redactKeys("let@me/in-please is wrong", address), "[key] is wrong");
+});
+
+test("the rest of an MCP server's command line stays readable", () => {
+  const lines = [
+    ["npx", "-y", "@modelcontextprotocol/server-filesystem@2025.11.25", "/home/someone/notes"],
+    ["C:\\Program Files\\nodejs\\node.exe", "C:\\Users\\someone\\n8n-mcp\\dist\\index.js"],
+    ["uvx", "--from", "git+https://github.com/someone/k8s-mcp-server@v1.2.3", "k8s-mcp-server"],
+    ["docker", "run", "-i", "--rm", "-v", "/srv/notes:/notes", "ghcr.io/someone/notes:latest"],
+    ["notes", "--region", "us-east-1", "--model", "claude-opus-5-5", "--port", "51234"],
+    ["notes", "--token-url", "https://login.example.test/oauth2/token"],
+    ["notes", "--use-session", "--read-only", "--author", "someone-else"],
+    ["psql-mcp", "-h", "db.example.test", "-U", "someone-else"],
+  ];
+  for (const [command = "", ...args] of lines) {
+    assert.equal(commandLine(command, ...args), [command, ...args].join(" "));
+  }
+});
+
+for (const adapter of ["claude-cli", "codex", "copilot"] as const) {
+  test(`${adapter}: a token an MCP server takes as an argument is removed`, async () => {
+    const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-key-"));
+    folders.push(folder);
+    const servers = [{ name: "notes", command: "npx", args: ["-y", "notes-mcp", "--token", KEY] }];
+    const quoted = `could not start: ${servers[0]?.command} ${servers[0]?.args.join(" ")}`;
+    const printing = ((_command, _args, options) =>
+      spawn(process.execPath, ["-e", `console.error("${quoted}"); process.exit(1)`], {
+        ...options,
+        env: {},
+      })) as SpawnFn;
+    const backend = makeBackend({ id: "c", adapter, env: { CODEX_HOME: folder } });
+    const error = await failure(createCliAdapter(printing), backend, {
+      folder,
+      mcpServers: servers,
+    });
+    assertNoKey(error.message, "the error");
+    assert.match(error.message, /could not start: npx -y notes-mcp --token \[key\]/);
+  });
+}
 
 test("folders and addresses a CLI gets are left in its errors", () => {
   const env = {

@@ -1,6 +1,6 @@
 import { GITHUB_TOKEN_ENVS } from "./github-device.ts";
 import { BackendError } from "./types.ts";
-import type { Backend } from "./types.ts";
+import type { Backend, McpServer } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
 type Keys = readonly (string | undefined)[];
@@ -33,6 +33,75 @@ export function secretsIn(variables: unknown): string[] {
       ? [value]
       : [],
   );
+}
+
+/** A flag that takes a value, and one given where a value was expected. */
+const FLAG = /^--?[A-Za-z][\w-]*$/;
+const ONLY_FLAG = /^(?:--[a-z][a-z-]*|-[A-Za-z]{1,2})$/;
+/** Flags, headers and settings whose value is, or may be, a password or token. */
+const SECRET_LABEL = /key|token|secret|pass|pwd|auth(?!or)|cred|bearer|header|cookie|session|pat$/i;
+const SECRET_SHORT_FLAG = /^-[Hkpu]$/;
+const VARIABLE = /^[A-Z][A-Z0-9_]*$/;
+/**
+ * Each `name=value` and `name: value`, without a header's scheme. It takes up no characters, so a
+ * name inside another's value is found too, as in a URL's query.
+ */
+const NAMED =
+  /(?<![\w-])(?=([\w-]+)["']?\s*[=:]\s*(?!\/\/)["']?(?:(?:basic|bearer|token)\s+)?([^\s"'&;,]+))/gi;
+/** The password in an address, such as a database's. */
+const URL_PASSWORD = /:\/\/[^\s/:@]*:([^\s/]+)@/g;
+
+/** Whether letters and digits are mixed as in a token, and not as in `claude-opus-5` or `n8n`. */
+const looksRandom = (piece: string) =>
+  piece
+    .split(/[-._]/)
+    .some((word) => word.length >= SHORTEST_KEY && /\d[A-Za-z]|[A-Za-z]\d{5}/.test(word));
+
+/** A value as it is, and as it reads when it was written for a URL. */
+function decoded(value: string): string[] {
+  try {
+    return [value, decodeURIComponent(value)];
+  } catch {
+    return [value];
+  }
+}
+
+/** What may be secret in one argument. `labelled` when the flag or name before it says it is. */
+function secretsInArg(arg: string, labelled: boolean): string[] {
+  const [, name = "", value] = /^([\w-]+)=([^]*)$/.exec(arg) ?? [];
+  if (value !== undefined && !labelled) {
+    return secretsInArg(value, SECRET_LABEL.test(name) || VARIABLE.test(name));
+  }
+  // An address is no secret itself, only what is in it.
+  const secret = labelled && !/^https?:\/\/\S+$/i.test(arg);
+  return [
+    ...(secret ? [arg] : []),
+    ...[...arg.matchAll(NAMED)].flatMap(([, label = "", own = ""]) =>
+      secret || SECRET_LABEL.test(label) ? decoded(own) : [],
+    ),
+    ...[...arg.matchAll(URL_PASSWORD)].flatMap(([, password = ""]) => decoded(password)),
+    ...arg.split(/[^\w.-]+/).filter(looksRandom),
+  ];
+}
+
+function secretsInArgs(args: readonly string[]): string[] {
+  return args.flatMap((arg, index) => {
+    const before = args[index - 1] ?? "";
+    const named = SECRET_SHORT_FLAG.test(before) || SECRET_LABEL.test(before);
+    const labelled = FLAG.test(before) && named && !ONLY_FLAG.test(arg);
+    // A whole command in one argument, as in `sh -c "server --token abc"`.
+    const words = arg.split(/\s+/).map((word) => word.replace(/^["']|["']$/g, ""));
+    return [...secretsInArg(arg, labelled), ...(words.length > 1 ? secretsInArgs(words) : [])];
+  });
+}
+
+/**
+ * What an MCP server is started with that is, or may be, a secret: all its variables, and the
+ * tokens on its command line, where many servers take theirs. The rest of the command line, such
+ * as a package or folder, stays readable.
+ */
+export function secretsOf({ command, args, env }: McpServer): string[] {
+  return [...Object.values(env ?? {}), ...secretsInArgs([command, ...args])];
 }
 
 /**
