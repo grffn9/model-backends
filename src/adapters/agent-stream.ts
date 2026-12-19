@@ -5,13 +5,18 @@
 import path from "node:path";
 import type { AdapterName, SessionEvent, StepEvent as Step, TokenUsage } from "../types.ts";
 
-/** What the stream reports as it goes: steps, and the CLI's session id once it prints it. */
-export type StreamEvent = Step | SessionEvent;
+/**
+ * What the stream reports as it goes: steps, the CLI's session id once it prints it and, when asked
+ * to stream text, the answer in parts.
+ */
+export type StreamEvent = Step | SessionEvent | { type: "text"; text: string };
 
 /** What one line of a CLI's output means. */
 type Parsed =
   | { type: "tool"; tool: string; summary: string }
   | { type: "message"; text: string }
+  /** A part of what the agent is saying in a step; the step's whole message follows. */
+  | { type: "delta"; step: number; text: string }
   | { type: "result"; text: string }
   | { type: "session"; id: string }
   /** fatal: the CLI says the run failed. Other errors may be retries it recovers from. */
@@ -24,7 +29,7 @@ type LineParser = (event: Record<string, unknown>) => Parsed[];
 export interface StreamOutcome {
   /** Steps from a last line that had no newline after it. */
   steps: StreamEvent[];
-  /** The final answer: the CLI's result, else the agent's last message. */
+  /** The final answer: the CLI's result, else the agent's last message. Less any text streamed. */
   text: string;
   errors: string[];
   fatal: boolean;
@@ -339,9 +344,12 @@ function agyParser(folder?: string): LineParser {
         return [tool(str(update.tool_name) || str(info.name), info.parameters, folder)];
       }
       if (update.step_type === "agent_response") {
-        const sofar = (text.get(index) ?? "") + str(update.text_delta);
+        const delta = str(update.text_delta);
+        const sofar = (text.get(index) ?? "") + delta;
         text.set(index, sofar);
-        if (update.state === "DONE" && sofar.trim()) return [{ type: "message", text: sofar }];
+        const parsed: Parsed[] = delta ? [{ type: "delta", step: index, text: delta }] : [];
+        if (update.state === "DONE" && sofar.trim()) parsed.push({ type: "message", text: sofar });
+        return parsed;
       }
       return [];
     }
@@ -463,30 +471,45 @@ const PARSERS: Partial<Record<AdapterName, (folder?: string) => LineParser>> = {
   copilot: copilotParser,
 };
 
+/** The blank line between what was said and a new paragraph, less the newlines already there. */
+function paragraphBreak(said: string): string {
+  if (!said) return "";
+  return said.endsWith("\n\n") ? "" : said.endsWith("\n") ? "\n" : "\n\n";
+}
+
 /**
  * Feeds a CLI's stdout through its parser. What the agent says is held until the next thing
  * happens: followed by a tool call it was narration, shown as a step; left at the end, and with
  * no result from the CLI, it is the answer. Output that is not JSON is kept as plain text, so a
  * CLI that ignores the JSON flag still gets its answer through.
+ *
+ * With `streamText`, for a chat, what the agent says is reported as text as it arrives instead,
+ * each step that says something in its own paragraph, and the outcome's text is only what is left
+ * to add. Antigravity is the one CLI here that prints its text in parts; the others' is whole.
  */
 export class AgentStream {
   private readonly parse: LineParser;
   private buffer = "";
   private held: string | null = null;
+  /** The text streamed so far, and the last step in it with what that step said. */
+  private streamed = "";
+  private lastStep: { index: number; text: string } | null = null;
   private result: string | null = null;
   private parsedAny = false;
   private raw = "";
   private readonly errors: string[] = [];
   private fatal = false;
   private reported: TokenUsage | null = null;
+  private readonly streamText: boolean;
 
-  constructor(adapter: AdapterName, folder?: string) {
+  constructor(adapter: AdapterName, folder?: string, streamText = false) {
     const make = PARSERS[adapter];
     if (!make) throw new Error(`${adapter} has no agent stream format`);
     this.parse = make(folder);
+    this.streamText = streamText;
   }
 
-  /** Steps to show now, from a chunk of stdout. */
+  /** Steps to show now, and text when it is streamed, from a chunk of stdout. */
   push(chunk: string): StreamEvent[] {
     this.buffer += chunk;
     const lines = this.buffer.split("\n");
@@ -515,7 +538,11 @@ export class AgentStream {
           steps.push(...this.flushHeld());
           steps.push({ type: "step", tool: parsed.tool, summary: parsed.summary });
           break;
+        case "delta":
+          if (this.streamText) steps.push(...this.say(parsed.step, parsed.text));
+          break;
         case "message":
+          if (this.streamed) break; // Its parts have gone out already.
           steps.push(...this.flushHeld());
           this.held = parsed.text;
           break;
@@ -537,6 +564,34 @@ export class AgentStream {
     return steps;
   }
 
+  private say(step: number, delta: string): StreamEvent[] {
+    let text = delta;
+    if (this.lastStep?.index === step) {
+      this.lastStep.text += delta;
+    } else {
+      text = delta.trimStart();
+      if (!text) return [];
+      this.lastStep = { index: step, text };
+      text = paragraphBreak(this.streamed) + text;
+    }
+    this.streamed += text;
+    return [{ type: "text", text }];
+  }
+
+  /**
+   * What the result adds to the streamed text. It may hold every step's text or only the last
+   * one's, spaced differently, so the end of the streamed text is compared without white space.
+   */
+  private unsaid(result: string): string {
+    const tight = (text: string) => text.replace(/\s+/g, "");
+    if (tight(this.streamed).endsWith(tight(result))) return "";
+    const response = result.trimStart();
+    for (const said of [this.streamed, this.lastStep?.text ?? ""]) {
+      if (said && response.startsWith(said)) return response.slice(said.length);
+    }
+    return paragraphBreak(this.streamed) + response;
+  }
+
   private flushHeld(): Step[] {
     if (this.held === null) return [];
     const summary = oneLine(this.held, MESSAGE_LENGTH);
@@ -552,9 +607,12 @@ export class AgentStream {
   finish(): StreamOutcome {
     const steps = this.buffer ? this.line(this.buffer) : [];
     this.buffer = "";
-    const text = this.fatal
-      ? ""
-      : (this.result ?? this.held ?? (this.parsedAny ? "" : this.raw.trim()));
+    let text = "";
+    if (!this.fatal) {
+      text = this.streamed
+        ? this.unsaid(this.result ?? "")
+        : (this.result ?? this.held ?? (this.parsedAny ? "" : this.raw.trim()));
+    }
     return { steps, text, errors: [...this.errors], fatal: this.fatal, usage: this.reported };
   }
 }
