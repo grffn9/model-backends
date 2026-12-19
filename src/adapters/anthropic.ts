@@ -1,7 +1,9 @@
 import Anthropic from "@anthropic-ai/sdk";
+import type { Logger } from "@anthropic-ai/sdk/client";
 import { WorkloadIdentityError } from "@anthropic-ai/sdk/lib/credentials/types";
 import { claudeCredential } from "../claude-auth.ts";
 import { applyEffort } from "../effort.ts";
+import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, Effort, GenerateInput, OutputEvent } from "../types.ts";
 import { parseRetryAfter } from "./http.ts";
@@ -118,18 +120,43 @@ function toBackendError(error: unknown): BackendError {
   if (error instanceof Anthropic.APIError) {
     return new BackendError("unavailable", error.message);
   }
+  if (error instanceof Error && error.cause instanceof SyntaxError) {
+    // The parser's own message quotes a piece of the event, which may be a piece of a key.
+    return new BackendError("unavailable", "Claude sent a stream event that isn't JSON");
+  }
   return new BackendError("unavailable", error instanceof Error ? error.message : "Claude failed");
+}
+
+/** The console without the keys, for the SDK, which logs a stream event it can't parse whole. */
+function consoleWithout(keys: (string | undefined)[]): Logger {
+  const clean = (arg: unknown): unknown => {
+    if (Array.isArray(arg)) return arg.map(clean);
+    return typeof arg === "string" ? redactKeys(arg, keys) : arg;
+  };
+  const at =
+    (level: keyof Logger) =>
+    (...args: unknown[]) =>
+      console[level](...args.map(clean));
+  return { error: at("error"), warn: at("warn"), info: at("info"), debug: at("debug") };
 }
 
 export const anthropicAdapter: Adapter = async function* (backend, input) {
   const credential = claudeCredential(backend);
   if (credential.type === "none") throw new BackendError("auth", credential.reason);
-  // Naming the profile keeps the SDK from reading ANTHROPIC_API_KEY or another credential instead.
-  const client = new Anthropic(
-    credential.type === "api-key"
-      ? { apiKey: credential.apiKey, maxRetries: 1 }
-      : { profile: credential.profile, maxRetries: 1 },
-  );
+  const keys = keysInUse(backend);
+  // Only the SDK reads a sign-in's token, so it is learned from the requests that carry it.
+  const fetchAndLearnToken: typeof fetch = (url, init) => {
+    keys.push(new Headers(init?.headers).get("authorization")?.replace(/^Bearer /i, ""));
+    return fetch(url, init);
+  };
+  const client = new Anthropic({
+    // Naming the profile keeps the SDK from reading ANTHROPIC_API_KEY or another credential instead.
+    ...(credential.type === "api-key"
+      ? { apiKey: credential.apiKey }
+      : { profile: credential.profile, fetch: fetchAndLearnToken }),
+    maxRetries: 1,
+    logger: consoleWithout(keys),
+  });
   const { model, effort } = applyEffort(backend, input.effort);
   if (effort && !isClaudeEffort(effort)) {
     throw new BackendError("bad_request", `Claude does not accept ${effort} effort`);
@@ -174,7 +201,7 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
       throw new BackendError("refused", "Claude declined this request");
     }
   } catch (error) {
-    const failure = toBackendError(error);
+    const failure = redactError(toBackendError(error), keys);
     if (credential.type === "sign-in" && failure.kind === "auth") {
       throw new BackendError(
         "auth",

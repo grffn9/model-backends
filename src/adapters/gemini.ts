@@ -1,4 +1,5 @@
 import { applyEffort } from "../effort.ts";
+import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, GenerateInput } from "../types.ts";
 import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
@@ -38,9 +39,19 @@ function buildContents({ messages, attachments }: GenerateInput): unknown[] {
   });
 }
 
+function parseChunk(payload: string): StreamChunk {
+  try {
+    return JSON.parse(payload) as StreamChunk;
+  } catch {
+    // The parser's own message quotes a piece of the payload, which may be a piece of a key.
+    throw new BackendError("unavailable", "Gemini sent a stream event that isn't JSON");
+  }
+}
+
 export const geminiAdapter: Adapter = async function* (backend, input) {
   const apiKey = backend.apiKey ?? (backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined);
   if (!apiKey) throw new BackendError("auth", `${backend.apiKeyEnv} is not set`);
+  const keys = keysInUse(backend);
   const { model, effort } = applyEffort(backend, input.effort);
   const generationConfig: Record<string, unknown> = {};
   if (input.images) generationConfig.responseModalities = ["TEXT", "IMAGE"];
@@ -64,14 +75,14 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
     if (!response.ok || !response.body) {
       throw errorFromStatus(
         response.status,
-        await response.text(),
+        redactKeys(await response.text(), keys),
         response.headers.get("retry-after"),
       );
     }
 
     let usage: UsageMetadata = {};
     for await (const payload of readSse(response.body)) {
-      const chunk = JSON.parse(payload) as StreamChunk;
+      const chunk = parseChunk(payload);
       if (chunk.error) {
         throw new BackendError("unavailable", chunk.error.message ?? "Stream error");
       }
@@ -105,6 +116,6 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
       }
     }
   } catch (error) {
-    throw errorFromFetch(error, input.signal);
+    throw redactError(errorFromFetch(error, input.signal), keys);
   }
 };

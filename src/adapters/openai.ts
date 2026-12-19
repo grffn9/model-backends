@@ -1,5 +1,6 @@
 import { applyEffort } from "../effort.ts";
 import { isLocalBackend } from "../local-servers.ts";
+import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, GenerateInput } from "../types.ts";
 import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
@@ -37,6 +38,7 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
   if (!apiKey && (backend.apiKeyEnv || !local)) {
     throw new BackendError("auth", `${backend.apiKeyEnv ?? "An API key"} is not set`);
   }
+  const keys = keysInUse(backend);
   const { model, effort } = applyEffort(backend, input.effort);
 
   try {
@@ -63,7 +65,7 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
     if (!response.ok || !response.body) {
       throw errorFromStatus(
         response.status,
-        await response.text(),
+        redactKeys(await response.text(), keys),
         response.headers.get("retry-after"),
       );
     }
@@ -90,6 +92,6 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       }
     }
   } catch (error) {
-    throw errorFromFetch(error, input.signal);
+    throw redactError(errorFromFetch(error, input.signal), keys);
   }
 };
