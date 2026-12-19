@@ -534,7 +534,7 @@ export function createCliAdapter(
       ...secretsIn(input.cliSettings?.claude?.env),
       // All of a server's variables, since an error can do without a harmless one's value.
       ...(agent ? (input.mcpServers ?? []) : []).flatMap((server) => [
-        ...Object.values(server.env ?? {}),
+        ...Object.values(server.env ?? {}).map(String),
         ...mcpSecrets(server),
       ]),
     ];

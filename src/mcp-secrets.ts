@@ -5,7 +5,9 @@ const SECRET_WORD =
   /^(?:auth|authorization|bearer|cookies?|cred(?:ential)?s?|jwt|mnemonic|oauth|pat|phrase|pw|session)$|(?:key|token|secret|password|passwd|passphrase|passcode|pwd|(?<!by|com)pass)s?$/i;
 /** A last word that makes it a name for something about the secret, as in --auth-type or KEY_FILE. */
 const ABOUT_WORD =
-  /^(?:audience|dir|domain|enabled|endpoint|env|environment|file|flow|host|id|issuer|limit|method|mode|name|path|port|provider|realm|region|scheme|scope|server|timeout|ttl|type|ur[il])s?$/i;
+  /^(?:audience|dir|domain|enabled|endpoint|env|environment|file|flow|header|host|id|issuer|limit|mechanism|method|mode|name|path|port|prefix|provider|realm|region|scheme|scope|server|source|timeout|ttl|type|ur[il]|user(?:name)?)s?$/i;
+/** Before `key`, a word that makes it an identifier, as in SONARQUBE_PROJECT_KEY. */
+const IDENTIFIER = /^(?:partition|primary|project|public|sort|space)$/i;
 const HEADER_FLAG = /^(?:--?headers?|-H)$/;
 const USER_FLAG = /^(?:--user|-u)$/;
 const FLAG = /^--?[A-Za-z][\w.-]*$/;
@@ -14,9 +16,9 @@ const ONLY_FLAG = /^(?:--[A-Za-z][A-Za-z-]*|-[A-Za-z]{1,2})$/;
 /** A shell's flag for the command to run, which then comes as one argument. */
 const RUNS_COMMAND = /^(?:-l?c|\/[ck])$/i;
 /** Programs that start others. Their own -p is a port, a project, a version or a package. */
-const STARTS_OTHERS = /(?:^|[\\/])(?:docker|podman|uv)(?:\.exe)?$/i;
-const STARTS_PACKAGE = /(?:^|[\\/])(?:bunx|npx|pnpx|uvx)(?:\.(?:cmd|exe))?$/i;
-const HARMLESS_HEADER = /^(?:accept|content|host|origin|referer|user-agent)/i;
+const STARTS_OTHERS = /(?:^|[\\/])(?:bunx|docker|npx|pnpx|podman|uvx?)(?:\.(?:cmd|exe))?$/i;
+const HARMLESS_HEADER =
+  /^(?:accept|content|host|origin|referer|user-agent)|(?:environment|org(?:anization)?|project|region|toolsets?|version)$/i;
 
 /** Only the secrets inside an address are removed, so that a text still shows where it goes. */
 const ADDRESS = /[a-z][a-z\d+.-]*:\/\/[^\s"']+/gi;
@@ -25,7 +27,7 @@ const ADDRESS_PASSWORD = /:\/\/([^\s/?#:@]*):([^\s/?#]*)@/;
 const BROKEN_PASSWORD = /:\/\/([^\s:@]*):(\S*)@/;
 /** A database's address without `://`: `me:pass@tcp(host)/db`, `me:pass@host`, `me/pass@host:1/db`. */
 const SHORT_ADDRESS =
-  /^(?!(?:[a-z]|docker|file|git|github|gitlab|jsr|npm|workspace):)(?:([^\s/:@]+):(?!\/\/)(\S+)@(?!sha\d+:)[\w.([-]+|(?:jdbc:oracle:\w+:)?([^\s/:@]+)\/(\S+)@(?:\/\/)?[\w.-]+:\d+\/)/i;
+  /^(?!(?:[a-z]|docker|file|git|github|gitlab|jsr|npm|workspace):)(?:(?!jdbc:)([^\s/:@]+):(?!\/\/)(\S+)@(?!sha\d+:)[\w.([-]+|(?:jdbc:oracle:\w+:)?([^\s/:@]+)\/(\S+)@(?:\/\/)?[\w.-]+:\d+[/:])/i;
 
 const FILE = /^[\w.-]+\.(?:[cm]?[jt]s|db|env|jar|json|pem|py|sqlite3?|toml|ya?ml)$/i;
 /** A file or folder in full: a name with an ending, or at least two folders deep. */
@@ -35,18 +37,19 @@ const PATH =
 const PLACEHOLDER = /^(?:\w+\s+)?\$(?:\{[^}]*\}|[A-Z_][A-Z\d_]*)$/;
 /** Ports, and a host or address with them, as in `8080:8080` and `127.0.0.1:3000`. */
 const NETWORK = /^(?:[\w.-]+:)?\d{1,5}(?:[.:]\d{1,5})*$/;
-const PACKAGE = /^(?:@[\w.-]+\/[\w.-]+(?:@[\w.-]+)?|[\w.-]+@\d[\w.-]*)$/;
 /** What databases are first set up with: no secret, and words that other text needs. */
 const DEFAULT_PASSWORD = /^(?:changeme|minioadmin|password|postgres(?:ql)?)$/i;
 
 /**
  * Each `name=value` and `name: value`, with the value in quotes or not. It takes up no characters,
- * so a name inside another's value is found too, as in an address's query.
+ * so a name inside another's value is found too, as in an address's query. A value may have & or ,
+ * in it, unless another name follows.
  */
 const PAIR =
-  /(?<![\w-])(?=([\w-]+)(?:\\*["'])?\s*[=:]\s*(?!\/\/)(?:(\\*["'])(.{1,4096}?)\2|((?:[\w-]*(?:basic|bearer|key|token)\s+)?[^\s"'&;,]{1,4096})))/gis;
-/** The token in a header's value, as in `Bearer abc`. */
-const AFTER_SCHEME = /(?:^|[\s"':=])[\w-]*(?:basic|bearer|key|token)\s+([^\s"',;]+)/gi;
+  /(?<![\w-])(?=([\w-]+)(?:\\*["'])?\s*[=:]\s*(?!\/\/)(?:(\\*["'])(.{1,4096}?)\2|((?:[\w-]*(?:basic|bearer|key|token)\s+)?(?:[^\s"'&;,]|[&,](?=[^\s"'&;,])(?![\w.-]+[=:])){1,4096})))/gis;
+/** The token in a header's value, as in `Bearer abc`, or after a flag, but not in a sentence. */
+const AFTER_SCHEME =
+  /(?:(?:^|["':=]\s*)[\w-]*(?:basic|bearer|key|token)|\s(?:bearer|--?[\w-]*(?:key|token)))\s+([^\s"',;]+)/gi;
 /** `NAME=value`, and not the end of a token such as `YWJj==`. */
 const ASSIGNED = /^(-{0,2}[\w-]+)=([^=][^]*)$/;
 
@@ -63,14 +66,20 @@ function isSecretName(name: string): boolean {
   return (
     words.some((word) => SECRET_WORD.test(word)) &&
     !ABOUT_WORD.test(words.at(-1) ?? "") &&
+    !(/^keys?$/i.test(words.at(-1) ?? "") && IDENTIFIER.test(words.at(-2) ?? "")) &&
     words[0] !== "no"
   );
 }
 
+/** Whether it is words and one number, as in `adventofcode2025` and `WebShop2Tools`. */
+const isNumberedName = (word: string) =>
+  /^[a-z]+\d{1,4}[a-z]*$/i.test(word) && !/[A-Z](?![a-z]{2})/.test(word);
+
 /** Whether letters and digits are mixed as in a token, and not as in `web3dashboard` or `k8s`. */
 function looksRandom(word: string): boolean {
   const runs = word.split(/(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)/i).length;
-  return word.length >= 16 ? runs > 1 : word.length >= 8 && runs > 3;
+  if (word.length < 16) return word.length >= 8 && runs > 3;
+  return runs > 1 && !isNumberedName(word);
 }
 const randomPieces = (text: string) =>
   text
@@ -90,8 +99,9 @@ function decoded(value: string): string {
 
 /** A value that its name says is a secret, unless it only says where one is. */
 function secretIn(value: string): string[] {
-  if (PLACEHOLDER.test(value) || isPlace(value) || /^[a-z][a-z\d+.-]*:\/\//i.test(value)) return [];
-  return [value, decoded(value)];
+  if (isPlace(value) || /^[a-z][a-z\d+.-]*:\/\//i.test(value)) return [];
+  // Parts that may be quoted alone: a password after its user, and the lines of a private key.
+  return [value, decoded(value), value.replace(/^[^\s:/]*[:/]/, ""), ...value.split("\\n")];
 }
 
 /** The password and tokens in an address. Its other parts stay readable. */
@@ -103,7 +113,7 @@ function secretsInAddress(address: string): string[] {
   // A part of the path or query can be a token, whose signs may be written as %2F and the like.
   const tokens = address.split(/[/?&=#]+/).filter((part) => {
     const letters = part.replace(/%[\da-f]{2}|[-_]/gi, "");
-    return /^(?=.*\d)(?=.*[a-z])(?=.*[A-Z])\w{16,}$/.test(letters);
+    return /^(?=.*\d)(?=.*[a-z])(?=.*[A-Z])\w{16,}$/.test(letters) && !isNumberedName(letters);
   });
   return [...(password === user ? [] : [password]), ...tokens].flatMap((own) => [
     own,
@@ -116,7 +126,7 @@ function secretsWithin(text: string): string[] {
   const [, user, password, owner, ownerPassword] = SHORT_ADDRESS.exec(text) ?? [];
   return [
     ...[...text.matchAll(PAIR)].flatMap(([, name = "", , quoted, bare = ""]) =>
-      isSecretName(name) ? secretIn(quoted ?? bare) : [],
+      isSecretName(name) ? [quoted ?? bare, bare.replace(/[&,].*/s, "")].flatMap(secretIn) : [],
     ),
     ...[...text.matchAll(AFTER_SCHEME)].flatMap(([, token = ""]) => secretIn(token)),
     ...(text.match(ADDRESS) ?? []).flatMap(secretsInAddress),
@@ -141,24 +151,39 @@ function secretsInValue(name: string, value: string): string[] {
     isSecret = !HARMLESS_HEADER.test(label) && !NETWORK.test(value) && !isPlace(value);
     if (isSecret) value = rest;
   } else if (name === "-p" || name === "-k") {
-    isSecret = !NETWORK.test(value) && !PACKAGE.test(value);
+    isSecret = !NETWORK.test(value);
   }
   if (!isSecret && /\s--?[a-z]/i.test(value)) return secretsInCommand(value);
   const whole = isSecret || BASE64.test(value) || LIKE_PASSWORD.test(value);
   return [...(whole ? secretIn(value) : []), ...secretsWithin(value)];
 }
 
+/** Whether a -p after these words is a starting program's own, and not the started server's. */
+function isStarters(words: string[]): boolean {
+  const program = words.findLastIndex((word) => STARTS_OTHERS.test(word));
+  return (
+    program !== -1 &&
+    words
+      .slice(program + 1)
+      .every(
+        (word, index, own) =>
+          /^(?:-.*|compose|run|tool)$/.test(word) ||
+          isPlace(word) ||
+          /^(?:-p|--from|--with)$/.test(own[index - 1] ?? ""),
+      )
+  );
+}
+
 function secretsInArgs(command: string, args: string[]): string[] {
-  const firstValue = args.findIndex((arg) => !arg.startsWith("-"));
   return args.flatMap((arg, index) => {
     const before = args[index - 1] ?? "";
     if (RUNS_COMMAND.test(before)) return secretsInCommand(arg);
     if (ONLY_FLAG.test(arg)) return [];
     // `--headers NAME VALUE` gives the name as an argument of its own.
     const isNamed = FLAG.test(before) || HEADER_FLAG.test(args[index - 2] ?? "");
-    const isOther =
-      STARTS_OTHERS.test(command) || (STARTS_PACKAGE.test(command) && index === firstValue);
-    const own = /^--?[A-Za-z][\w.-]*=/.test(arg) || (before === "-p" && isOther);
+    const own =
+      /^--?[A-Za-z][\w.-]*=/.test(arg) ||
+      (before === "-p" && isStarters([command, ...args.slice(0, index - 1)]));
     return secretsInValue(isNamed && !own ? before : "", arg);
   });
 }
@@ -187,5 +212,7 @@ export function mcpSecrets({ command, args, env }: McpServer): string[] {
     ...secretsInArgs(command, (args ?? []).map(String)),
     ...Object.entries(env ?? {}).flatMap(([name, value]) => secretsInValue(name, String(value))),
   ];
-  return [...new Set(found)].filter((secret) => secret && !DEFAULT_PASSWORD.test(secret));
+  return [...new Set(found)].filter(
+    (secret) => secret && !DEFAULT_PASSWORD.test(secret) && !PLACEHOLDER.test(secret),
+  );
 }

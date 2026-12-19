@@ -544,6 +544,7 @@ test("a token in an address an MCP server takes is found, and the address stays 
     [`me:${WORDS}@127.0.0.1:3306/app`, "me:[key]@127.0.0.1:3306/app"],
     [`me/${SIGNS}@db.test:1521/XE`, "me/[key]@db.test:1521/XE"],
     [`me/${SIGNS}@//db.test:1521/XE`, "me/[key]@//db.test:1521/XE"],
+    [`jdbc:oracle:thin:me/${SIGNS}@db.test:1521:XE`, "jdbc:oracle:thin:me/[key]@db.test:1521:XE"],
     // Not written as %2F and the like, so no program can read the address, and some quote it.
     [`postgresql://me:${BASE64}@db.test:5432/app`, "postgresql://me:[key]@db.test:5432/app"],
     ["postgresql://me:20262027#Summer@db.test/app", "postgresql://me:[key]@db.test/app"],
@@ -597,6 +598,7 @@ test("the part of a secret a CLI may quote alone is found too", () => {
       { NOTES_PAT: secret },
       ...(secret === WORDS ? [] : [{ WHATEVER: secret }, { WHATEVER: `Bearer ${secret}` }]),
       { AUTH_HEADER: `Bearer ${secret}` },
+      { HTTP_BASIC_AUTH: `someone:${secret}` },
       { MCP_HEADERS: JSON.stringify({ Authorization: `Bearer ${secret}` }) },
       { DATABASE_URI: `me:${secret}@tcp(db.test:3306)/app` },
     ];
@@ -633,6 +635,14 @@ test("the rest of an MCP server's command line stays readable", () => {
     ["npx", "-y", "@someone/mcp", "--no-auth", "--transport=stdio", "--passthrough", "everything"],
     ["uv", "run", "-p", "python3.12", "--with", "mcp[cli]>=1.2", "mcp", "run", "server.py"],
     ["docker", "compose", "-p", "web-shop", "run", "notes-server"],
+    ["cmd", "/c", "docker", "compose", "-f", "compose.yaml", "-p", "web-shop", "run", "notes"],
+    ["cmd", "/c", "npx", "-y", "-p", "typescript@5.9.2", "-p", "ts-node-dev", "notes-mcp"],
+    ["sh", "-c", "docker run -i --rm -e NOTES_TOKEN ghcr.io/someone/notes-server"],
+    ["sh", "-c", "notes-mcp postgresql://me:${DB_PASSWORD}@db.test/app"],
+    ["notes", "--header", "x-goog-user-project: acme-web-shop", "--project-key", "web-shop-here"],
+    ["notes", "C:/dev/adventofcode2025", "--repository", "C:\\dev\\personalwebsite2"],
+    ["uvx", "--from", "git+https://github.com/Someone/mcp-3D-printer-server", "printer-server"],
+    ["notes", "mongodb://db.test/app?authSource=webshop_production&authMechanism=SCRAM-SHA-256"],
     ["C:\\Program Files (x86)\\nodejs\\node.exe", "server.js", "--oauth2Proxy", "enabled-here"],
     ["docker", "run", "--mount", "type=bind,src=/Users/someone/Desktop,dst=/projects/Desktop"],
     ["npx", "mcp-remote", "https://a.test/mcp", "--header", "Authorization: Bearer ${NOTES_TOKEN}"],
@@ -642,8 +652,10 @@ test("the rest of an MCP server's command line stays readable", () => {
     assert.equal(commandLine(command, ...args), [command, ...args].join(" "));
   }
   const env = {
+    AUTH_USERNAME: "web-shop-bot",
     AZURE_DEVOPS_DEFAULT_PROJECT: "WebShopPlatform",
     EMBEDDING_MODEL: "sentence-transformers/all-MiniLM-L6-v2",
+    GITHUB_REPO: "octo9/nextjs14dashboard",
     GITHUB_REPOSITORY: "acme2/web-shop",
     KEYCLOAK_REALM: "production",
     NOTES_AUTH_FLOW: "service_principal",
@@ -653,6 +665,8 @@ test("the rest of an MCP server's command line stays readable", () => {
     NOTES_URL: "https://a.test/mcp?q=me@a.test",
     OLLAMA_MODEL: "llama3.2:latest",
     POSTGRES_PASSWORD: "postgres",
+    SONARQUBE_PROJECT_KEY: "web-shop-platform",
+    TOOL_DESCRIPTION: "Search the design token documentation and API key management notes",
     TZ: "America/New_York",
   };
   assert.deepEqual(mcpSecrets({ name: "notes", command: "notes", args: [], env }), []);
@@ -661,9 +675,51 @@ test("the rest of an MCP server's command line stays readable", () => {
 test("a secret whose name says so is found whatever it looks like", () => {
   for (const secret of ["SUMMER_2026", "/Winter2026!", "~/letmein", "letmeinplease", "20262027"]) {
     const env = { DB_PASSWORD: secret };
-    assert.deepEqual(mcpSecrets({ name: "notes", command: "notes", args: [], env }), [secret]);
+    const found = mcpSecrets({ name: "notes", command: "notes", args: [], env });
+    assert.ok(found.includes(secret), secret);
     assert.equal(commandLine("notes", "--db-password", secret), "notes --db-password [key]");
     assert.equal(commandLine("notes", `--dbPassword=${secret}`), "notes --dbPassword=[key]");
+  }
+});
+
+test("a password with signs in it is found whole in a connection string", () => {
+  for (const password of ["dev&prod2026", "Kx9vL2mQ4z&tRwPq7Lm", "Qwerty,2026", "a,b&c,d&e,f"]) {
+    for (const [before, after] of [
+      ["Server=db.test;User ID=me;Password=", ";Encrypt=True"],
+      ["host=db.test user=me password=", " dbname=app"],
+      ["-Dnotes.datasource.password=", ""],
+    ]) {
+      const given = `${before}${password}${after}`;
+      assert.equal(commandLine("notes", given), `notes ${before}[key]${after}`);
+      const found = mcpSecrets({ name: "n", command: "n", args: [], env: { NOTES_DB: given } });
+      assert.equal(redactKeys(`${password} is wrong`, found), "[key] is wrong");
+    }
+  }
+  const query = "https://a.test/mcp?token=letmeinplease&team=web-shop,notes";
+  assert.equal(commandLine("notes", query), `notes ${query.replace("letmeinplease", "[key]")}`);
+});
+
+test("-p is a password, except where a program that starts others takes it", () => {
+  const password = "Welcome@123";
+  for (const command of [
+    ["jbang", "jdbc@quarkiverse/servers", "jdbc:postgresql://localhost/app", "-u", "me"],
+    ["npx", "-y", "notes-mcp"],
+    ["docker", "run", "-i", "mcp/notes"],
+  ]) {
+    assert.equal(
+      commandLine(command[0] ?? "", ...command.slice(1), "-p", password),
+      `${command.join(" ")} -p [key]`,
+    );
+  }
+});
+
+test("a private key is found when its lines are quoted as real ones", () => {
+  const lines = ["-----BEGIN PRIVATE KEY-----", BASE64, WORDS, "-----END PRIVATE KEY-----"];
+  for (const value of [lines.join("\\n"), JSON.stringify({ private_key: lines.join("\n") })]) {
+    const env = { NOTES_PRIVATE_KEY: value };
+    const found = mcpSecrets({ name: "notes", command: "notes", args: [], env });
+    const shown = redactKeys(lines.join("\n"), found);
+    assert.ok(!shown.includes(BASE64) && !shown.includes(WORDS), shown);
   }
 });
 
