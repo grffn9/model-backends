@@ -93,7 +93,7 @@ Pass `replySchema`, a JSON Schema, to have a chat's reply hold to it, so your pa
 | Backend           | How it gets the schema                                                                                          |
 | ----------------- | --------------------------------------------------------------------------------------------------------------- |
 | Claude Code       | `--json-schema`. The reply is the result's `structured_output`, or its text when it has none.                   |
-| Codex             | `--output-schema` with a temp file in the sandbox folder, removed when the run ends.                            |
+| Codex             | `--output-schema` with a temp file only you can read, removed when the run ends.                                |
 | Anthropic API     | `output_config.format`.                                                                                         |
 | OpenAI-compatible | `response_format` with `type: "json_schema"` and `strict: true`. Some hosts and models refuse it with an error. |
 
@@ -111,6 +111,10 @@ Pass `mcpServers` with `folder` to give an agent run stdio MCP servers besides t
 | Antigravity | Not supported: it reads servers only from its own settings and plugins. Add them with `agy mcp add`.                                                                                                                                                                                                                                                          |
 
 In Claude Code and Copilot these win over a server of the same name set up there; in Codex its own one stays. Claude Code and Copilot also fill in `${NAME}` in a server's settings from their environment, and Copilot `$NAME` too.
+
+## Settings for one run
+
+Pass `cliSettings` with `folder` to give an agent run settings of its own, used over the CLI's for that run. Nothing is written to the folder or to the CLI's settings, and chats ignore it. `claude` takes what Claude Code's `settings.json` does, such as `hooks`, and goes to `--settings` as a temp file only you can read, removed when the run ends. `codex` takes numbers and switches by their `config.toml` key, such as `{ tool_output_token_limit: 4000 }`, and goes to `-c`. Copilot and Antigravity get none.
 
 ## Token usage
 

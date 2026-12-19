@@ -621,6 +621,7 @@ test("a chat's reply schema goes to Claude Code inline, and to no CLI that can't
       undefined,
       [],
       {},
+      {},
       { schema: REPLY_SCHEMA, file: "/tmp/schema.json" },
     ).args;
   const claude = args("claude-cli");
@@ -655,7 +656,7 @@ function schemaCodex(then = "") {
   return { spawnFn, files };
 }
 
-test("Codex reads a reply schema from a file in the sandbox, gone however the run ends", async () => {
+test("Codex reads a reply schema from a file of its own, gone however the run ends", async () => {
   const request = input({ replySchema: REPLY_SCHEMA });
   const answering = schemaCodex();
   const events = await drain(createCliAdapter(answering.spawnFn), codex, request);
@@ -675,8 +676,7 @@ test("Codex reads a reply schema from a file in the sandbox, gone however the ru
 
   for (const { files } of [answering, failing, hanging]) {
     assert.equal(files.length, 1);
-    assert.equal(path.basename(path.dirname(files[0] as string)), "model-backends-sandbox");
-    assert.ok(!existsSync(files[0] as string));
+    assert.ok(!existsSync(path.dirname(files[0] as string)));
   }
 });
 
