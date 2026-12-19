@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { applyEffort } from "../effort.ts";
-import { keysInUse, redactKeys, secretsIn, secretsOf } from "../redact.ts";
+import { mcpSecrets } from "../mcp-secrets.ts";
+import { keysInUse, redactKeys, secretsIn } from "../redact.ts";
 import { withoutSecrets } from "../secret-env.ts";
 import { prepareMcp } from "./cli-mcp.ts";
 import type { McpInvocation, PreparedMcp } from "./cli-mcp.ts";
@@ -531,7 +532,7 @@ export function createCliAdapter(
       // The host's own secrets too, such as AWS_SECRET_ACCESS_KEY, which a CLI inherits.
       ...secretsIn(childVariables),
       ...secretsIn(input.cliSettings?.claude?.env),
-      ...(agent ? (input.mcpServers ?? []) : []).flatMap(secretsOf),
+      ...(agent ? (input.mcpServers ?? []) : []).flatMap(mcpSecrets),
     ];
     const failed = (output: string, code: number | null) =>
       classifyFailure(redactKeys(output, keys), command, code);
