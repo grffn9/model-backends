@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -15,6 +16,7 @@ import {
   ClaudeLogin,
   SIGNED_IN_MARKER,
   claudeLoginEnv,
+  repairSpawnHelper,
   screenLines,
   spawnHelperProblem,
 } from "../src/claude-login.ts";
@@ -244,4 +246,46 @@ test("a node-pty spawn-helper without its execute bit is explained", () => {
   assert.equal(spawnHelperProblem(dir, "darwin", "arm64"), "");
   assert.equal(spawnHelperProblem(dir, "win32", "x64"), "", "Windows uses ConPTY, no helper");
   assert.equal(spawnHelperProblem(path.join(dir, "none"), "linux", "x64"), "");
+});
+
+test("a node-pty spawn-helper without its execute bit gets it, as chmod +x would", () => {
+  const dir = folder();
+  const prebuilt = path.join(dir, "prebuilds", "darwin-arm64");
+  mkdirSync(prebuilt, { recursive: true });
+  const helper = path.join(prebuilt, "spawn-helper");
+  writeFileSync(helper, "", { mode: 0o644 });
+  chmodSync(helper, 0o644);
+  assert.equal(repairSpawnHelper(dir, "darwin", "arm64"), "");
+  assert.equal(statSync(helper).mode & 0o777, 0o755);
+  assert.equal(spawnHelperProblem(dir, "darwin", "arm64"), "");
+});
+
+test("a node-pty spawn-helper that can't be changed still names the chmod to run", () => {
+  const dir = folder();
+  const prebuilt = path.join(dir, "prebuilds", "darwin-x64");
+  mkdirSync(prebuilt, { recursive: true });
+  const helper = path.join(prebuilt, "spawn-helper");
+  writeFileSync(helper, "", { mode: 0o644 });
+  chmodSync(helper, 0o644);
+  const refuse = () => {
+    throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+  };
+  assert.match(
+    repairSpawnHelper(dir, "darwin", "x64", refuse),
+    /isn't executable: run chmod \+x ".*spawn-helper"/,
+  );
+  assert.equal(statSync(helper).mode & 0o777, 0o644);
+});
+
+test("an executable spawn-helper, or none, is left alone", () => {
+  const dir = folder();
+  const prebuilt = path.join(dir, "prebuilds", "linux-x64");
+  mkdirSync(prebuilt, { recursive: true });
+  const helper = path.join(prebuilt, "spawn-helper");
+  writeFileSync(helper, "", { mode: 0o700 });
+  chmodSync(helper, 0o700);
+  const untouched = () => assert.fail("chmod should not run");
+  assert.equal(repairSpawnHelper(dir, "linux", "x64", untouched), "");
+  assert.equal(repairSpawnHelper(path.join(dir, "none"), "linux", "x64", untouched), "");
+  assert.equal(repairSpawnHelper(dir, "win32", "x64", untouched), "");
 });
