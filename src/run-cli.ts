@@ -1,4 +1,4 @@
-import crossSpawn from "cross-spawn";
+import { spawn as crossSpawn } from "cross-spawn";
 
 /** Runs a command in the given environment and resolves to its output; rejects if it fails. */
 export type RunCli = (
