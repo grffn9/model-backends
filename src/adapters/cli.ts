@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import crossSpawn from "cross-spawn";
+import { spawn as crossSpawn } from "cross-spawn";
 import { applyEffort } from "../effort.ts";
 import { mcpSecrets } from "../mcp-secrets.ts";
 import { keysInUse, redactKeys, secretsIn } from "../redact.ts";
