@@ -1,4 +1,13 @@
-import { accessSync, constants, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn as crossSpawn } from "cross-spawn";
@@ -183,6 +192,15 @@ const runCommand: RunCommand = (file, args, options) =>
 
 const NO_NODE_PTY = "Signing in to Claude here needs node-pty: npm install node-pty";
 
+/** node-pty's spawn-helper binaries that exist here: its own build, then the prebuild. */
+function spawnHelpers(packageDir: string, platform: NodeJS.Platform, arch: string): string[] {
+  if (platform === "win32") return [];
+  return [
+    path.join(packageDir, "build", "Release", "spawn-helper"),
+    path.join(packageDir, "prebuilds", `${platform}-${arch}`, "spawn-helper"),
+  ].filter((file) => existsSync(file));
+}
+
 /**
  * node-pty's macOS and Linux prebuilds start the terminal through a spawn-helper binary, which
  * some releases ship without its execute bit (and npm may block the install script that would
@@ -193,14 +211,35 @@ export function spawnHelperProblem(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
 ): string {
-  if (platform === "win32") return "";
-  const helpers = [
-    path.join(packageDir, "build", "Release", "spawn-helper"),
-    path.join(packageDir, "prebuilds", `${platform}-${arch}`, "spawn-helper"),
-  ].filter((file) => existsSync(file));
+  const helpers = spawnHelpers(packageDir, platform, arch);
   if (!helpers.length) return "";
   if (helpers.some((file) => isExecutable(file))) return "";
   return `node-pty's spawn-helper isn't executable: run chmod +x "${helpers.at(-1)}"`;
+}
+
+/**
+ * Gives node-pty's spawn-helper the execute bit it should have shipped with: node-pty 1.1.0's
+ * npm tarball has it as 644 (microsoft/node-pty#850, fixed from 1.2.0-beta.4 by #858), and no
+ * install script of node-pty's sets it. Execute goes to whoever may read the file, as chmod +x
+ * would. Returns the problem left, or "", so a folder this process can't change still gets the
+ * chmod to run.
+ */
+export function repairSpawnHelper(
+  packageDir: string,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  chmod: (file: string, mode: number) => void = chmodSync,
+): string {
+  if (!spawnHelperProblem(packageDir, platform, arch)) return "";
+  for (const file of spawnHelpers(packageDir, platform, arch)) {
+    try {
+      const mode = statSync(file).mode & 0o7777;
+      chmod(file, mode | ((mode & 0o444) >> 2));
+    } catch {
+      // Not this process's to change, or read-only: the problem says what to run.
+    }
+  }
+  return spawnHelperProblem(packageDir, platform, arch);
 }
 
 function isExecutable(file: string): boolean {
@@ -229,7 +268,7 @@ async function loadNodePty(): Promise<{ spawn: SpawnPty } | { problem: string }>
   } catch {
     // Resolved by import above; without a path there is nothing more to check.
   }
-  const problem = packageDir ? spawnHelperProblem(packageDir) : "";
+  const problem = packageDir ? repairSpawnHelper(packageDir) : "";
   return problem ? { problem } : { spawn };
 }
 
