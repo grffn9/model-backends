@@ -130,6 +130,8 @@ Every adapter yields a `usage` event with the tokens its provider reported: `inp
 
 A session that is carried on (see `session`) is reported differently: Claude Code, Codex and Copilot then report the whole session's usage, earlier runs included. The adapter keeps each kept session's last total in memory and reports only what a run added since. A run that carries on a session it has no total for, such as the first after a restart, reports no usage rather than the session's.
 
+A Copilot CLI too old to know `--usage-output-file` is run again without it, and from then on without it for as long as the process runs. Its calls report no usage.
+
 `UsageLedger.record` keeps the details, plus an optional `job` and `stage` you choose, such as a build and its step. `jobUsage(jobs)` sums each job's calls by stage from the ones that reported usage, and counts the ones that didn't.
 
 A call's `effort` is the level it ran at, which `runWithFallback` records for you. An app that calls adapters itself passes `callEffort(backend, sent)`, where `sent` is the effort the adapter got for that call, after any clamping or retry. It is `default` when the model has levels but was sent none, so it ran at a default the provider doesn't name, `no-setting` when the model takes no effort, and unset when it wasn't recorded, as for calls from before 0.12.0. A stored level is the one sent: no adapter reads one back from the provider. A ledger from an older version gains the column when it is opened, and that version can still use the file.
