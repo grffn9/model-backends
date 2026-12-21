@@ -407,7 +407,7 @@ const IMAGE_GRACE_MS = 60 * 60_000;
 function removeLeftoverImages(longestRunMs: number): void {
   const folder = sandboxDir();
   const cutoff = Date.now() - longestRunMs - IMAGE_GRACE_MS;
-  let names: string[] = [];
+  let names: string[];
   try {
     names = readdirSync(folder);
   } catch {
