@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
+import type { TestContext } from "node:test";
 import {
   buildInvocation,
   childEnv,
@@ -600,6 +611,73 @@ test("Codex's image files are deleted when the run fails, is cancelled or can't 
     assert.equal(images.length, 1);
     assert.ok(!existsSync(images[0] as string));
   }
+});
+
+/**
+ * Gives one test a temp folder of its own. The test files run in processes of their own that share
+ * the usual one, so another's CLI run would delete the old image files a test puts there.
+ */
+function ownTempFolder(t: TestContext): string {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-test-"));
+  const names = ["TMPDIR", "TEMP", "TMP"];
+  const saved = names.map((name) => process.env[name]);
+  for (const name of names) process.env[name] = folder;
+  t.after(() => {
+    names.forEach((name, index) => {
+      if (saved[index] === undefined) delete process.env[name];
+      else process.env[name] = saved[index];
+    });
+    rmSync(folder, { recursive: true, force: true });
+  });
+  return folder;
+}
+
+test("image files a killed process left are deleted by the next CLI run, and no others", async (t) => {
+  const sandbox = path.join(ownTempFolder(t), "model-backends-sandbox");
+  mkdirSync(sandbox);
+  const HOUR = 60 * 60_000;
+  const place = (name: string, ageMs: number) => {
+    const file = path.join(sandbox, name);
+    writeFileSync(file, "image");
+    const then = new Date(Date.now() - ageMs);
+    utimesSync(file, then, then);
+    return file;
+  };
+  const leftover = place(`${randomUUID()}.png`, 4 * HOUR);
+  // An agent may run for 2 hours, so another process could still be using this one.
+  const running = place(`${randomUUID()}.jpg`, 2 * HOUR);
+  const notOurs = [place("holiday.png", 48 * HOUR), place(`${randomUUID()}.txt`, 48 * HOUR)];
+
+  await drain(
+    createCliAdapter(fakeCli("process.stdout.write('hi')")),
+    makeBackend({ id: "c", adapter: "copilot" }),
+  );
+  assert.ok(!existsSync(leftover));
+  for (const file of [running, ...notOurs]) assert.ok(existsSync(file), file);
+});
+
+test("an image this process is still using is kept, however old it is", async (t) => {
+  ownTempFolder(t);
+  const { spawnFn, images } = fakeCodex("setInterval(() => {}, 1000);");
+  const controller = new AbortController();
+  const request = input({ attachments: [PNG], signal: controller.signal });
+  await assert.rejects(
+    async () => {
+      for await (const event of createCliAdapter(spawnFn)(codex, request)) {
+        if (event.type !== "usage") continue;
+        const image = images[0] as string;
+        utimesSync(image, new Date(0), new Date(0));
+        await drain(
+          createCliAdapter(fakeCli("process.stdout.write('hi')")),
+          makeBackend({ id: "c", adapter: "copilot" }),
+        );
+        assert.ok(existsSync(image));
+        controller.abort();
+      }
+    },
+    (error: BackendError) => error.kind === "cancelled",
+  );
+  assert.ok(!existsSync(images[0] as string));
 });
 
 const REPLY_SCHEMA = {

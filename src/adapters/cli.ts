@@ -1,7 +1,15 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn as crossSpawn } from "cross-spawn";
@@ -382,6 +390,41 @@ function imageFilePath(image: Attachment): string {
   return path.join(sandboxDir(), `${randomUUID()}.${CODEX_IMAGES[image.mime]}`);
 }
 
+/** An image file's name, as imageFilePath makes it. */
+const IMAGE_FILE = new RegExp(
+  `^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.(?:${Object.values(CODEX_IMAGES).join("|")})$`,
+);
+/** Image files this process still needs, however long their runs take. */
+const imagesInUse = new Set<string>();
+/** How much longer than the longest run an image file is kept, for a run that is slow to stop. */
+const IMAGE_GRACE_MS = 60 * 60_000;
+
+/**
+ * Deletes image files left by a process that was killed before it could. Another process's run
+ * may still be using a newer file, so only one older than any run can last goes. A file that
+ * can't be deleted, such as another user's in a shared temp folder, is left.
+ */
+function removeLeftoverImages(longestRunMs: number): void {
+  const folder = sandboxDir();
+  const cutoff = Date.now() - longestRunMs - IMAGE_GRACE_MS;
+  let names: string[];
+  try {
+    names = readdirSync(folder);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const file = path.join(folder, name);
+    if (!IMAGE_FILE.test(name) || imagesInUse.has(file)) continue;
+    try {
+      const stat = lstatSync(file);
+      if (stat.isFile() && stat.mtimeMs < cutoff) rmSync(file, { force: true });
+    } catch {
+      // Already gone, or not this user's to delete.
+    }
+  }
+}
+
 /** A new file for Copilot to write one run's usage to, outside the folder it works in. */
 function usageFilePath(): string {
   const folder = path.join(os.tmpdir(), "model-backends-usage");
@@ -668,6 +711,7 @@ export function createCliAdapter(
         throw new BackendError("unavailable", `${backend.label} cannot read ${mime} files`);
       }
     }
+    removeLeftoverImages(Math.max(timeoutMs, agentTimeoutMs, AGENT_TIMEOUT_MS));
     const images: string[] = [];
     // A chat stays tool-free, so it never gets a server.
     const mcp = prepareMcp(
@@ -682,6 +726,7 @@ export function createCliAdapter(
       for (const image of input.attachments) {
         const file = imageFilePath(image);
         images.push(file);
+        imagesInUse.add(file);
         // Readable only by this user, since the temp folder is shared on Linux.
         writeFileSync(file, Buffer.from(image.data, "base64"), { mode: 0o600 });
       }
@@ -704,7 +749,10 @@ export function createCliAdapter(
       mcp.remove();
       settingsFile?.remove();
       schemaFile?.remove();
-      for (const image of images) rmSync(image, { force: true });
+      for (const image of images) {
+        rmSync(image, { force: true });
+        imagesInUse.delete(image);
+      }
     }
   };
 }
