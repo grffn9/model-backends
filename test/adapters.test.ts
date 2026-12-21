@@ -203,8 +203,11 @@ test("agy takes a prompt too long for its command line on stdin, on every OS", (
 
   const short = buildInvocation(makeBackend({ id: "c", adapter: "agy" }), "hi");
   assert.equal(short.stdin, undefined);
-  assert.equal(short.json, false);
+  assert.deepEqual(short.args.slice(-2), ["-p", "hi"]);
   assert.ok(!short.args.includes("--input-format"));
+  // JSON too, since agy reports its usage nowhere else.
+  assert.equal(short.args[short.args.indexOf("--output-format") + 1], "stream-json");
+  assert.equal(short.json, true);
 });
 
 test("Codex runs one tool-free turn that reads the prompt from stdin", () => {

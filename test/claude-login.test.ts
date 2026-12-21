@@ -235,47 +235,61 @@ test("without Claude Code it says so", async () => {
   assert.equal(await login.status(), false);
 });
 
+/** Windows has no execute bit: every file there passes as executable, so there's none to check. */
+const HAS_EXECUTE_BIT = process.platform !== "win32";
+const needsExecuteBit = { skip: HAS_EXECUTE_BIT ? false : "Windows has no execute bit" };
+
 test("a node-pty spawn-helper without its execute bit is explained", () => {
   const dir = folder();
   const prebuilt = path.join(dir, "prebuilds", "darwin-arm64");
   mkdirSync(prebuilt, { recursive: true });
   const helper = path.join(prebuilt, "spawn-helper");
   writeFileSync(helper, "", { mode: 0o644 });
-  assert.match(spawnHelperProblem(dir, "darwin", "arm64"), /isn't executable: run chmod \+x/);
+  if (HAS_EXECUTE_BIT) {
+    assert.match(spawnHelperProblem(dir, "darwin", "arm64"), /isn't executable: run chmod \+x/);
+  }
   chmodSync(helper, 0o755);
   assert.equal(spawnHelperProblem(dir, "darwin", "arm64"), "");
   assert.equal(spawnHelperProblem(dir, "win32", "x64"), "", "Windows uses ConPTY, no helper");
   assert.equal(spawnHelperProblem(path.join(dir, "none"), "linux", "x64"), "");
 });
 
-test("a node-pty spawn-helper without its execute bit gets it, as chmod +x would", () => {
-  const dir = folder();
-  const prebuilt = path.join(dir, "prebuilds", "darwin-arm64");
-  mkdirSync(prebuilt, { recursive: true });
-  const helper = path.join(prebuilt, "spawn-helper");
-  writeFileSync(helper, "", { mode: 0o644 });
-  chmodSync(helper, 0o644);
-  assert.equal(repairSpawnHelper(dir, "darwin", "arm64"), "");
-  assert.equal(statSync(helper).mode & 0o777, 0o755);
-  assert.equal(spawnHelperProblem(dir, "darwin", "arm64"), "");
-});
+test(
+  "a node-pty spawn-helper without its execute bit gets it, as chmod +x would",
+  needsExecuteBit,
+  () => {
+    const dir = folder();
+    const prebuilt = path.join(dir, "prebuilds", "darwin-arm64");
+    mkdirSync(prebuilt, { recursive: true });
+    const helper = path.join(prebuilt, "spawn-helper");
+    writeFileSync(helper, "", { mode: 0o644 });
+    chmodSync(helper, 0o644);
+    assert.equal(repairSpawnHelper(dir, "darwin", "arm64"), "");
+    assert.equal(statSync(helper).mode & 0o777, 0o755);
+    assert.equal(spawnHelperProblem(dir, "darwin", "arm64"), "");
+  },
+);
 
-test("a node-pty spawn-helper that can't be changed still names the chmod to run", () => {
-  const dir = folder();
-  const prebuilt = path.join(dir, "prebuilds", "darwin-x64");
-  mkdirSync(prebuilt, { recursive: true });
-  const helper = path.join(prebuilt, "spawn-helper");
-  writeFileSync(helper, "", { mode: 0o644 });
-  chmodSync(helper, 0o644);
-  const refuse = () => {
-    throw Object.assign(new Error("EPERM"), { code: "EPERM" });
-  };
-  assert.match(
-    repairSpawnHelper(dir, "darwin", "x64", refuse),
-    /isn't executable: run chmod \+x ".*spawn-helper"/,
-  );
-  assert.equal(statSync(helper).mode & 0o777, 0o644);
-});
+test(
+  "a node-pty spawn-helper that can't be changed still names the chmod to run",
+  needsExecuteBit,
+  () => {
+    const dir = folder();
+    const prebuilt = path.join(dir, "prebuilds", "darwin-x64");
+    mkdirSync(prebuilt, { recursive: true });
+    const helper = path.join(prebuilt, "spawn-helper");
+    writeFileSync(helper, "", { mode: 0o644 });
+    chmodSync(helper, 0o644);
+    const refuse = () => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    };
+    assert.match(
+      repairSpawnHelper(dir, "darwin", "x64", refuse),
+      /isn't executable: run chmod \+x ".*spawn-helper"/,
+    );
+    assert.equal(statSync(helper).mode & 0o777, 0o644);
+  },
+);
 
 test("an executable spawn-helper, or none, is left alone", () => {
   const dir = folder();

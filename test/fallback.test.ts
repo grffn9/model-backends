@@ -235,6 +235,44 @@ test("a cancelled call is recorded with the last usage it reported, not the sum"
   assert.equal(call?.usd, 7);
 });
 
+test("a call that reported no usage counts as unreported, not as a report of nothing", async () => {
+  const ledger = new UsageLedger(":memory:");
+  const job = "job";
+  const recorded = async (adapter: Adapter) => {
+    await run({
+      backends: [makeBackend({ id: "a", price: { input: 2, output: 10 } })],
+      adapters: { openai: adapter },
+      ledger,
+    }).catch(() => {});
+    const [call] = ledger.recent(1);
+    assert.ok(call);
+    // The job's own totals are what `estimated` decides, so give them this call.
+    ledger.record({ ...call, job, stage: call.status });
+    return call;
+  };
+
+  const silent = await recorded((_backend, input) => replies("ok")(input));
+  assert.equal(silent.estimated, true);
+  assert.deepEqual([silent.inputTokens, silent.outputTokens, silent.usd], [0, 0, 0]);
+
+  const cutOff = await recorded(async function* () {
+    yield { type: "text", text: "half an ans" };
+    throw new BackendError("cancelled", "Request cancelled");
+  });
+  assert.equal(cutOff.estimated, true);
+
+  const reporting = await recorded(async function* () {
+    yield { type: "text", text: "ok" };
+    yield { type: "usage", inputTokens: 3, outputTokens: 2 };
+  });
+  assert.equal(reporting.estimated, false);
+  assert.deepEqual([reporting.inputTokens, reporting.outputTokens], [3, 2]);
+
+  const stages = ledger.jobUsage([job]);
+  const total = (key: "calls" | "unreported") => stages.reduce((sum, stage) => sum + stage[key], 0);
+  assert.deepEqual([total("calls"), total("unreported")], [1, 2]);
+});
+
 test("usage reported before any output does not mark a fallback as a restart", async () => {
   const down: Adapter = async function* () {
     yield { type: "usage", inputTokens: 5, outputTokens: 0 };

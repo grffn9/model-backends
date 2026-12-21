@@ -180,13 +180,13 @@ test("shell wrappers are taken off commands", () => {
   assert.equal(unwrapShell(pwsh), `@'\nhi\n'@ | Set-Content a.txt" 2>&1`);
 });
 
-test("agent invocations ask each CLI for its JSON stream; Antigravity and Copilot chats stay plain text", () => {
+test("agent invocations ask each CLI for its JSON stream; only Copilot chats stay plain text", () => {
   const args = (adapter: AdapterName, agent: boolean) =>
     buildInvocation(makeBackend({ id: "c", adapter }), "hi", undefined, agent).args.join(" ");
   assert.match(args("claude-cli", true), /--output-format stream-json --verbose/);
   assert.match(args("claude-cli", false), /--output-format json/);
   assert.match(args("agy", true), /--output-format stream-json/);
-  assert.doesNotMatch(args("agy", false), /--output-format/);
+  assert.match(args("agy", false), /--output-format stream-json/);
   assert.match(args("codex", true), /--json/);
   assert.match(args("codex", false), /--json/);
   assert.match(args("copilot", true), /--output-format json/);

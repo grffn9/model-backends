@@ -1,4 +1,4 @@
-/** A long Antigravity chat, which agy answers in stream-json: its text streams as it arrives. */
+/** Antigravity chats, which agy answers in stream-json: the text streams as it arrives. */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -57,9 +57,13 @@ function fakeAgy() {
   };
 }
 
-function chat(spawn: SpawnFn, folder?: string): AsyncGenerator<OutputEvent> {
+function chat(
+  spawn: SpawnFn,
+  folder?: string,
+  content = "y".repeat(40_000),
+): AsyncGenerator<OutputEvent> {
   return createCliAdapter(spawn)(makeBackend({ id: "a", adapter: "agy" }), {
-    messages: [{ role: "user", content: "y".repeat(40_000) }],
+    messages: [{ role: "user", content }],
     attachments: [],
     signal: new AbortController().signal,
     folder,
@@ -112,6 +116,31 @@ test(
     );
   },
 );
+
+test("a short agy chat streams its text and reports its usage", { timeout: 10_000 }, async () => {
+  const agy = fakeAgy();
+  const events = chat(agy.spawn, undefined, "Why are there tides?");
+  agy.write(delta(1, LONG));
+  // Sent while agy is still answering, not once it is done.
+  assert.deepEqual((await events.next()).value, { type: "text", text: LONG });
+  agy.write(delta(1, "More.") + success(`${LONG}More.`));
+  agy.end();
+  const rest: OutputEvent[] = [];
+  for await (const event of events) rest.push(event);
+  assert.equal(textOf(rest), "More.");
+  assert.deepEqual(
+    rest.filter((event) => event.type === "usage"),
+    [
+      {
+        type: "usage",
+        inputTokens: 15,
+        outputTokens: 3,
+        cachedInputTokens: 5,
+        reasoningTokens: 1,
+      },
+    ],
+  );
+});
 
 test("a recorded long agy chat streams in parts and says its answer once", async () => {
   const { events, text, error } = await run(RECORDED.split(/(?<=\n)/));

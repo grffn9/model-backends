@@ -126,9 +126,11 @@ Every adapter yields a `usage` event with the tokens its provider reported: `inp
 | Claude Code | The `result` message, chat (`--output-format json`) and agent mode alike: `modelUsage` summed over every model, and `total_cost_usd`. |
 | Codex       | The last `turn.completed` event (`--json`, chat and agent mode), which has every turn so far.                                         |
 | Copilot     | The file `--usage-output-file` writes when the run ends: tokens per model and `totalNanoAiu` (10^9 to an AI credit).                  |
-| Antigravity | The `result` event of `--output-format stream-json`: agent mode, and chats long enough to go on stdin. Shorter chats report nothing.  |
+| Antigravity | The `result` event of `--output-format stream-json`, chat and agent mode alike.                                                       |
 
 A session that is carried on (see `session`) is reported differently: Claude Code, Codex and Copilot then report the whole session's usage, earlier runs included. The adapter keeps each kept session's last total in memory and reports only what a run added since. A run that carries on a session it has no total for, such as the first after a restart, reports no usage rather than the session's.
+
+A run on a kept session that is stopped or times out before its CLI reports usage can't be given its share. Claude Code prints usage only in its final `result` and Copilot writes its file only when a run ends, so there is no total to compare with, and the adapter doesn't guess one. The next run on that session then reports the stopped run's tokens as part of its own, so the session's sum is right but its split between runs isn't. If the stopped run was the session's first, the next run has no earlier total and reports no usage.
 
 A Copilot CLI too old to know `--usage-output-file` is run again without it, and from then on without it for as long as the process runs. Its calls report no usage.
 
