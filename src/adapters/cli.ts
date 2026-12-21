@@ -181,9 +181,9 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * invocation runs in a folder the user picked, with tools on and approvals skipped, since no
  * one is there to approve them; it uses the CLI's own setup, as running it there by hand would.
  * Agents print JSON lines, so each step can be shown as it happens (see agent-stream.ts);
- * `json` says the CLI will print them. Claude Code and Codex chats print JSON too, for the usage
- * it carries; they print their answer whole either way. A long Antigravity chat prints JSON because
- * its prompt goes on stdin, and its answer comes in parts. Copilot writes its usage to `usageFile`.
+ * `json` says the CLI will print them. Claude Code, Codex and Antigravity chats print JSON too, for
+ * the usage it carries. Claude Code and Codex print their answer whole either way, and Antigravity's
+ * comes in parts. Copilot writes its usage to `usageFile`.
  * `env` is added to the CLI's environment.
  *
  * `unattended` is for an agent run no one reads, such as an automated build. Claude Code then
@@ -341,17 +341,17 @@ export function buildInvocation(
         ...(resume ? { sessionId: resume } : {}),
       };
     case "agy": {
-      // agy takes its prompt as an argument, which streams a chat's text as it comes. A longer
-      // prompt, such as a long conversation, goes on stdin as a stream-json message instead,
-      // which agy accepts only with JSON output; AgentStream reads the text from that as it comes.
+      // agy reports its usage only in stream-json, which also carries a chat's text in parts as it
+      // comes, so every run asks for it. The prompt goes as an argument, or when it is too long for
+      // one, such as a long conversation, on stdin as a stream-json message.
       const onStdin = prompt.length > ARG_PROMPT_LIMIT;
-      const json = agent || onStdin;
       return {
         args: [
           "--model",
           model,
           ...effortArgs("--effort"),
-          ...(json ? ["--output-format", "stream-json"] : []),
+          "--output-format",
+          "stream-json",
           ...(agent
             ? ["--dangerously-skip-permissions"]
             : ["--disable-slash-commands", "--settings", AGY_DENY_ALL_TOOLS]),
@@ -361,7 +361,7 @@ export function buildInvocation(
         ...(onStdin
           ? { stdin: `${JSON.stringify({ event: "user", message: { content: prompt } })}\n` }
           : {}),
-        json,
+        json: true,
         ...(resume ? { sessionId: resume } : {}),
       };
     }
