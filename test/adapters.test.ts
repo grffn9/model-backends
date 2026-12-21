@@ -14,6 +14,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
+import type { TestContext } from "node:test";
 import {
   buildInvocation,
   childEnv,
@@ -612,18 +613,34 @@ test("Codex's image files are deleted when the run fails, is cancelled or can't 
   }
 });
 
+/**
+ * Gives one test a temp folder of its own. The test files run in processes of their own that share
+ * the usual one, so another's CLI run would delete the old image files a test puts there.
+ */
+function ownTempFolder(t: TestContext): string {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-test-"));
+  const names = ["TMPDIR", "TEMP", "TMP"];
+  const saved = names.map((name) => process.env[name]);
+  for (const name of names) process.env[name] = folder;
+  t.after(() => {
+    names.forEach((name, index) => {
+      if (saved[index] === undefined) delete process.env[name];
+      else process.env[name] = saved[index];
+    });
+    rmSync(folder, { recursive: true, force: true });
+  });
+  return folder;
+}
+
 test("image files a killed process left are deleted by the next CLI run, and no others", async (t) => {
-  const sandbox = path.join(os.tmpdir(), "model-backends-sandbox");
-  mkdirSync(sandbox, { recursive: true });
-  const made: string[] = [];
-  t.after(() => made.forEach((file) => rmSync(file, { force: true })));
+  const sandbox = path.join(ownTempFolder(t), "model-backends-sandbox");
+  mkdirSync(sandbox);
   const HOUR = 60 * 60_000;
   const place = (name: string, ageMs: number) => {
     const file = path.join(sandbox, name);
     writeFileSync(file, "image");
     const then = new Date(Date.now() - ageMs);
     utimesSync(file, then, then);
-    made.push(file);
     return file;
   };
   const leftover = place(`${randomUUID()}.png`, 4 * HOUR);
@@ -639,7 +656,8 @@ test("image files a killed process left are deleted by the next CLI run, and no 
   for (const file of [running, ...notOurs]) assert.ok(existsSync(file), file);
 });
 
-test("an image this process is still using is kept, however old it is", async () => {
+test("an image this process is still using is kept, however old it is", async (t) => {
+  ownTempFolder(t);
   const { spawnFn, images } = fakeCodex("setInterval(() => {}, 1000);");
   const controller = new AbortController();
   const request = input({ attachments: [PNG], signal: controller.signal });
