@@ -393,3 +393,95 @@ test("a session carried on with no earlier total known reports no usage", async 
   });
   assert.deepEqual(usageOf(after), [{ input: 50, output: 6 }]);
 });
+
+/** A Copilot from before --usage-output-file: it refuses the flag, as its argument parser does. */
+function oldCopilot(answer = "Done.") {
+  const runs: { args: string[]; stdin: string }[] = [];
+  const spawnFn: SpawnFn = (_command, args, options) => {
+    const run = { args, stdin: "" };
+    runs.push(run);
+    const script = `
+      if (process.argv.includes("--usage-output-file")) {
+        process.stderr.write("error: unknown option '--usage-output-file'\\n");
+        process.exitCode = 1;
+      } else {
+        const data = { content: ${JSON.stringify(answer)}, phase: "final_answer" };
+        process.stdout.write(process.argv.includes("json")
+          ? JSON.stringify({ type: "assistant.message", data }) + "\\n"
+          : data.content);
+      }`;
+    const child = spawn(process.execPath, ["-e", script, "--", ...args], options);
+    const end = child.stdin.end.bind(child.stdin);
+    child.stdin.end = ((chunk: unknown) => {
+      run.stdin = String(chunk ?? "");
+      return end(chunk as string);
+    }) as typeof child.stdin.end;
+    return child;
+  };
+  return { spawnFn, runs };
+}
+
+async function askCopilot(spawnFn: SpawnFn, command: string, input: Partial<GenerateInput> = {}) {
+  const backend = makeBackend({ id: "c", adapter: "copilot", command });
+  const events: OutputEvent[] = [];
+  const request = {
+    messages: [{ role: "user" as const, content: "hi" }],
+    attachments: [],
+    signal: new AbortController().signal,
+    ...input,
+  };
+  for await (const event of createCliAdapter(spawnFn)(backend, request)) events.push(event);
+  return events;
+}
+
+const answerOf = (events: OutputEvent[]) =>
+  events.map((event) => (event.type === "text" ? event.text : "")).join("");
+
+test("a Copilot CLI that refuses the usage flag runs without it, and isn't asked again", async () => {
+  const { spawnFn, runs } = oldCopilot();
+  const flagged = () => runs.map((run) => run.args.includes("--usage-output-file"));
+  const events = await askCopilot(spawnFn, "copilot-old-chat");
+  assert.equal(answerOf(events), "Done.");
+  assert.deepEqual(usageOf(events), []);
+  assert.deepEqual(flagged(), [true, false]);
+
+  assert.equal(answerOf(await askCopilot(spawnFn, "copilot-old-chat")), "Done.");
+  assert.deepEqual(flagged(), [true, false, false]);
+  // Another Copilot on this computer may be newer.
+  await askCopilot(spawnFn, "copilot-other");
+  assert.deepEqual(flagged().slice(3), [true, false]);
+});
+
+test("a kept Copilot session keeps its id when it starts again without the usage flag", async () => {
+  const { spawnFn, runs } = oldCopilot();
+  const events = await askCopilot(spawnFn, "copilot-old-agent", {
+    folder: tempFolder(),
+    session: {},
+    messages: [
+      { role: "user", content: "first prompt" },
+      { role: "assistant", content: "first answer" },
+      { role: "user", content: "fix the tests" },
+    ],
+  });
+  const [id] = sessionsOf(events);
+  assert.match(id ?? "", UUID);
+  assert.deepEqual(sessionsOf(events), [id]);
+  assert.deepEqual(
+    runs.map((run) => after(run.args, "--session-id")),
+    [id, id],
+  );
+  // The session is still new, so it is told everything.
+  assert.match(runs[1]?.stdin ?? "", /first prompt[\s\S]*fix the tests/);
+  assert.equal(answerOf(events), "Done.");
+});
+
+test("another Copilot failure is not tried again", async () => {
+  let starts = 0;
+  const failing: SpawnFn = (_command, _args, options) => {
+    starts += 1;
+    const script = "process.stderr.write('boom'); process.exitCode = 1;";
+    return spawn(process.execPath, ["-e", script], options);
+  };
+  await assert.rejects(askCopilot(failing, "copilot-broken"), /boom/);
+  assert.equal(starts, 1);
+});

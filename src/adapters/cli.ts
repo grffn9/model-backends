@@ -448,6 +448,23 @@ function rememberUsage(id: string, total: TokenUsage): void {
   }
 }
 
+/** The Copilot commands that have refused `--usage-output-file`, for as long as this process runs. */
+const withoutUsageFile = new Set<string>();
+/** An older Copilot's error for the flag, such as "error: unknown option '--usage-output-file'". */
+const USAGE_FILE_REFUSED =
+  /(?:unknown|unrecogni[sz]ed|unexpected|invalid)\b[^\n]{0,40}--usage-output-file/i;
+
+/** Copilot refused the usage flag before doing anything, so the run can start again without it. */
+class UsageFileRefused extends Error {
+  /** The id the run was started under, already reported when its session is kept. */
+  readonly sessionId: string | undefined;
+
+  constructor(sessionId: string | undefined) {
+    super("This Copilot CLI doesn't know --usage-output-file");
+    this.sessionId = sessionId;
+  }
+}
+
 /** The usage Copilot wrote, or null when it wrote none. The file is removed either way. */
 function readUsageFile(file: string): TokenUsage | null {
   try {
@@ -541,9 +558,12 @@ export function createCliAdapter(
     mcp: PreparedMcp,
     settings: SettingsInvocation,
     schemaFile?: string,
+    refused?: UsageFileRefused,
   ): AsyncGenerator<OutputEvent> {
     const agent = Boolean(input.folder);
-    const usageFile = backend.adapter === "copilot" ? usageFilePath() : undefined;
+    const command = backend.command ?? backend.adapter;
+    const usageFile =
+      backend.adapter === "copilot" && !withoutUsageFile.has(command) ? usageFilePath() : undefined;
     const mcpConfig = input.folder ? path.join(input.folder, ".mcp.json") : "";
     const session = agent ? input.session : undefined;
     // A session carried on has the conversation and instructions already, so it gets the new turn.
@@ -561,14 +581,14 @@ export function createCliAdapter(
       input.effort,
       agent,
       input.unattended ? { mcpConfig: existsSync(mcpConfig) ? mcpConfig : undefined } : undefined,
-      session,
+      // Started again, a new session keeps the id it was reported under.
+      refused?.sessionId ? { id: refused.sessionId } : session,
       usageFile,
       images,
       mcp,
       settings,
       input.replySchema && { schema: input.replySchema, file: schemaFile },
     );
-    const command = backend.command ?? backend.adapter;
     const childVariables = { ...childEnv(backend), ...env, ...mcp.env };
     const keys = [
       ...keysInUse(backend),
@@ -628,6 +648,7 @@ export function createCliAdapter(
         reported = event.id;
         return true;
       });
+    let printed = false;
     let held = "";
     let released = false;
     /** The text to send now: none until there is too much for it to be a limit message. */
@@ -650,10 +671,11 @@ export function createCliAdapter(
       return own ? [{ type: "usage" as const, ...own }] : [];
     };
     try {
-      if (sessionId) yield { type: "session", id: sessionId };
+      if (sessionId && !refused) yield { type: "session", id: sessionId };
       child.stdout.setEncoding("utf8");
       for await (const chunk of child.stdout as AsyncIterable<string>) {
         const clean = chunk.replace(ANSI, "");
+        if (clean.trim()) printed = true;
         if (stream) {
           yield* show(stream.push(clean));
           yield* usageEvent(stream.usage);
@@ -671,6 +693,9 @@ export function createCliAdapter(
       if (input.signal.aborted) throw new BackendError("cancelled", "Request cancelled");
       if (timedOut) throw new BackendError("timeout", `${command} timed out`);
       if (spawnError) throw new BackendError("unavailable", `Could not start ${command}`);
+      if (usageFile && code !== 0 && !printed && USAGE_FILE_REFUSED.test(stderr)) {
+        throw new UsageFileRefused(sessionId);
+      }
       if (outcome) {
         yield* show(outcome.steps);
         // Text already sent is an answer, so what it says is no sign of why the run failed.
@@ -744,7 +769,14 @@ export function createCliAdapter(
         // Codex reads a schema only from a file.
         schemaFile = writePrivateJson("schema", input.replySchema);
       }
-      yield* run(backend, input, images, mcp, settings, schemaFile?.file);
+      try {
+        yield* run(backend, input, images, mcp, settings, schemaFile?.file);
+      } catch (error) {
+        if (!(error instanceof UsageFileRefused)) throw error;
+        // An older Copilot: it runs without the flag, and reports no usage.
+        withoutUsageFile.add(backend.command ?? backend.adapter);
+        yield* run(backend, input, images, mcp, settings, schemaFile?.file, error);
+      }
     } finally {
       mcp.remove();
       settingsFile?.remove();

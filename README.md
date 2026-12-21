@@ -132,6 +132,8 @@ A session that is carried on (see `session`) is reported differently: Claude Cod
 
 A run on a kept session that is stopped or times out before its CLI reports usage can't be given its share. Claude Code prints usage only in its final `result` and Copilot writes its file only when a run ends, so there is no total to compare with, and the adapter doesn't guess one. The next run on that session then reports the stopped run's tokens as part of its own, so the session's sum is right but its split between runs isn't. If the stopped run was the session's first, the next run has no earlier total and reports no usage.
 
+A Copilot CLI too old to know `--usage-output-file` is run again without it, and from then on without it for as long as the process runs. Its calls report no usage.
+
 `UsageLedger.record` keeps the details, plus an optional `job` and `stage` you choose, such as a build and its step. `jobUsage(jobs)` sums each job's calls by stage from the ones that reported usage, and counts the ones that didn't.
 
 A call's `effort` is the level it ran at, which `runWithFallback` records for you. An app that calls adapters itself passes `callEffort(backend, sent)`, where `sent` is the effort the adapter got for that call, after any clamping or retry. It is `default` when the model has levels but was sent none, so it ran at a default the provider doesn't name, `no-setting` when the model takes no effort, and unset when it wasn't recorded, as for calls from before 0.12.0. A stored level is the one sent: no adapter reads one back from the provider. A ledger from an older version gains the column when it is opened, and that version can still use the file.
