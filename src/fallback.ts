@@ -66,6 +66,9 @@ export interface FallbackOptions {
   now?: () => number;
 }
 
+/** The counts of a call whose provider reported no usage. */
+const NOTHING_REPORTED: TokenUsage = { inputTokens: 0, outputTokens: 0 };
+
 /** Failures worth trying the next backend for. A cancel stops the run. */
 const FALLS_BACK: ReadonlySet<FailureKind> = new Set([
   "rate_limit",
@@ -131,7 +134,7 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
     yield { type: "attempt", backend: backend.id, label: backend.label };
     const started = now();
     let sent = false;
-    let usage: TokenUsage = { inputTokens: 0, outputTokens: 0 };
+    let usage: TokenUsage | null = null;
     // Each backend gets the level nearest the one asked for, or none if it takes no setting.
     const effort = input.effort && nearestEffort(backend, input.effort);
     try {
@@ -166,11 +169,10 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
       continue;
     }
 
-    const usd =
-      (usage.inputTokens * backend.price.input + usage.outputTokens * backend.price.output) / 1e6;
     const latencyMs = now() - started;
     record(options, backend, effort, "ok", usage, latencyMs);
-    const { inputTokens, outputTokens } = usage;
+    const { inputTokens, outputTokens } = usage ?? NOTHING_REPORTED;
+    const usd = (inputTokens * backend.price.input + outputTokens * backend.price.output) / 1e6;
     yield {
       type: "done",
       backend: backend.id,
@@ -201,14 +203,16 @@ function forOtherBackends(input: GenerateInput): GenerateInput {
   return input.session?.id ? { ...input, session: {} } : input;
 }
 
+/** Records a call. With no usage reported it is marked estimated, so its zeros aren't a report. */
 function record(
   options: FallbackOptions,
   backend: Backend,
   effort: Effort | undefined,
   status: string,
-  usage: TokenUsage,
+  reported: TokenUsage | null,
   latencyMs: number,
 ): void {
+  const usage = reported ?? NOTHING_REPORTED;
   options.ledger?.record({
     ts: (options.now ?? Date.now)(),
     account: backend.account,
@@ -220,7 +224,7 @@ function record(
       (usage.inputTokens * backend.price.input + usage.outputTokens * backend.price.output) / 1e6,
     weight: 1,
     latencyMs,
-    estimated: false,
+    estimated: reported === null,
     effort: callEffort(backend, effort),
   });
 }
