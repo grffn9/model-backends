@@ -2,7 +2,7 @@ import { applyEffort } from "../effort.ts";
 import { isLocalBackend } from "../local-servers.ts";
 import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
-import type { Adapter, GenerateInput, OutputEvent } from "../types.ts";
+import type { Adapter, Attachment, GenerateInput, OutputEvent } from "../types.ts";
 import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
 
 interface StreamChunk {
@@ -34,20 +34,33 @@ function usageEvent(usage: ChunkUsage): OutputEvent {
   };
 }
 
-function buildMessages({ messages, attachments, instructions }: GenerateInput): unknown[] {
-  const images = attachments.filter((file) => file.mime.startsWith("image/"));
+type ContentPart =
+  { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
+
+function attachmentPart({ name, mime, data }: Attachment, label: string): ContentPart {
+  // Hosts differ in the image types they take, and answer one they don't with an error.
+  if (mime.startsWith("image/")) {
+    return { type: "image_url", image_url: { url: `data:${mime};base64,${data}` } };
+  }
+  if (mime.startsWith("text/")) {
+    const text = Buffer.from(data, "base64").toString("utf8");
+    return { type: "text", text: `File ${name}:\n${text}` };
+  }
+  throw new BackendError("unavailable", `${label} cannot read ${mime} files`);
+}
+
+function buildMessages(
+  { messages, attachments, instructions }: GenerateInput,
+  label: string,
+): unknown[] {
+  const files = attachments.map((file) => attachmentPart(file, label));
   const turns = messages.map((message, index) => {
-    if (index !== messages.length - 1 || !images.length) return message;
-    return {
-      role: message.role,
-      content: [
-        ...images.map((file) => ({
-          type: "image_url",
-          image_url: { url: `data:${file.mime};base64,${file.data}` },
-        })),
-        { type: "text", text: message.content },
-      ],
-    };
+    if (index !== messages.length - 1 || !files.length) return message;
+    const parts: ContentPart[] = [...files, { type: "text", text: message.content }];
+    const texts = parts.flatMap((part) => (part.type === "text" ? [part.text] : []));
+    // Parts are only needed for images, so text goes as the plain string a text-only host expects.
+    const content = texts.length === parts.length ? texts.join("\n\n") : parts;
+    return { role: message.role, content };
   });
   const system = instructions?.trim();
   return system ? [{ role: "system", content: system }, ...turns] : turns;
@@ -77,7 +90,7 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
         // Extras go first so they can add fields but never replace the ones below.
         ...backend.extraBody,
         model,
-        messages: buildMessages(input),
+        messages: buildMessages(input, backend.label),
         stream: true,
         stream_options: { include_usage: true },
         ...(effort ? { reasoning_effort: effort } : {}),

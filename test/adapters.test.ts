@@ -938,6 +938,61 @@ test("OpenAI-compatible adapter sends reasoning_effort only when there is one", 
   assert.equal("reasoning_effort" in (bodies[1] ?? {}), false);
 });
 
+test("OpenAI-compatible adapter sends images and text files with the last message, in order", async () => {
+  process.env.TEST_KEY = "key";
+  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const earlier = [
+    { role: "user" as const, content: "hi" },
+    { role: "assistant" as const, content: "hello" },
+  ];
+  const messages = [...earlier, { role: "user" as const, content: "Compare these" }];
+  const data = Buffer.from("naïve, 1").toString("base64");
+  const csv = { name: "a.csv", mime: "text/csv", data };
+  await drain(openaiAdapter, backend, input({ messages, attachments: [PNG, csv, JPG] }));
+  const image = (file: typeof PNG) => ({
+    type: "image_url",
+    image_url: { url: `data:${file.mime};base64,${file.data}` },
+  });
+  assert.deepEqual(bodies[0]?.messages, [
+    ...earlier,
+    {
+      role: "user",
+      content: [
+        image(PNG),
+        { type: "text", text: "File a.csv:\nnaïve, 1" },
+        image(JPG),
+        { type: "text", text: "Compare these" },
+      ],
+    },
+  ]);
+
+  // Without an image the content stays a plain string.
+  await drain(openaiAdapter, backend, input({ attachments: [csv] }));
+  assert.deepEqual(bodies[1]?.messages, [
+    { role: "user", content: "File a.csv:\nnaïve, 1\n\nhello" },
+  ]);
+});
+
+test("OpenAI-compatible adapter makes no request with an attachment it can't send", async () => {
+  process.env.TEST_KEY = "key";
+  globalThis.fetch = (() => assert.fail("made a request")) as typeof fetch;
+  const backend = makeBackend({
+    id: "d",
+    label: "DeepSeek",
+    baseUrl: "https://example.test",
+    apiKeyEnv: "TEST_KEY",
+  });
+  for (const mime of ["application/pdf", "application/zip"]) {
+    const file = { name: "a", mime, data: "AA==" };
+    await assert.rejects(drain(openaiAdapter, backend, input({ attachments: [PNG, file] })), {
+      name: "BackendError",
+      kind: "unavailable",
+      message: `DeepSeek cannot read ${mime} files`,
+    });
+  }
+});
+
 test("OpenAI-compatible adapter asks for a strict JSON schema only when given one", async () => {
   process.env.TEST_KEY = "key";
   const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"{}"}}]}']));
