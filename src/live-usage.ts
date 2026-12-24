@@ -5,8 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { runCli as runCliCommand } from "./run-cli.ts";
 import type { RunCli } from "./run-cli.ts";
+import { redactKeys } from "./redact.ts";
 import { withoutSecrets } from "./secret-env.ts";
-import type { Account, LimitUsage, LimitWindow, LiveUsageSource } from "./types.ts";
+import type {
+  Account,
+  LimitUsage,
+  LimitWindow,
+  LiveUsageConfig,
+  LiveUsageSource,
+} from "./types.ts";
 
 type Env = Record<string, string | undefined>;
 type Raw = Record<string, unknown>;
@@ -339,7 +346,10 @@ export interface ProviderUsage {
 
 type Reader<T> = (account: Account, signal: AbortSignal) => Promise<T>;
 
-/** Reads an account's usage. A bare list of limits means the provider named no plan. */
+/**
+ * Reads an account's usage. A bare list of limits means the provider named no plan. When
+ * account.liveUsage.person is set, a reader must use account.liveUsage.token and nothing else.
+ */
 export type LiveReader = Reader<LimitUsage[] | ProviderUsage>;
 
 /** Seams for tests. Each defaults to the real thing. */
@@ -425,20 +435,43 @@ async function getJson(
 }
 
 /**
+ * Whether this usage is one person's rather than the host's. A token field alone says so, even an
+ * empty one, so an app that sets it from a missing value doesn't get the host's usage.
+ */
+const isPersonal = (config: LiveUsageConfig | undefined): config is LiveUsageConfig =>
+  config !== undefined && (config.person === true || "token" in config);
+
+const NO_PERSON_TOKEN = "This person has no Copilot token to read usage with";
+
+/**
  * Reads Copilot credits, and the plan GitHub names in copilot_plan, with the same GitHub sign-in
- * the Copilot CLI would use.
+ * the Copilot CLI would use. For a person's account (see forUser) that is their own token only.
  */
 export function copilotReader(deps: ReaderDeps = {}): Reader<ProviderUsage> {
   const fetchFn = deps.fetch ?? fetch;
   const env = deps.env ?? process.env;
   const run = deps.run ?? runCommand;
   const now = deps.now ?? Date.now;
-  return async (_account, signal) => {
+  const hostSignIn = async () => {
     const envName = GITHUB_TOKEN_ENV.find((name) => env[name]?.trim());
     const token = envName ? env[envName]?.trim() : await run("gh", ["auth", "token"]);
     if (!token) {
       throw new LiveUsageError("Run gh auth login, or set GH_TOKEN, to read Copilot usage");
     }
+    const refused = envName
+      ? `GitHub rejected the token in ${envName}`
+      : "GitHub rejected the gh sign-in. Run gh auth login";
+    return { token, refused };
+  };
+  const personSignIn = (config: LiveUsageConfig) => {
+    const token = config.token?.trim();
+    if (!token) throw new LiveUsageError(NO_PERSON_TOKEN);
+    return { token, refused: "GitHub rejected this person's Copilot token. Connect it again" };
+  };
+  return async (account, signal) => {
+    const { token, refused } = isPersonal(account.liveUsage)
+      ? personSignIn(account.liveUsage)
+      : await hostSignIn();
     const { status, body } = await getJson(
       fetchFn,
       COPILOT_URL,
@@ -447,13 +480,7 @@ export function copilotReader(deps: ReaderDeps = {}): Reader<ProviderUsage> {
       "GitHub",
       now,
     );
-    if (status === 401) {
-      throw new LiveUsageError(
-        envName
-          ? `GitHub rejected the token in ${envName}`
-          : "GitHub rejected the gh sign-in. Run gh auth login",
-      );
-    }
+    if (status === 401) throw new LiveUsageError(refused);
     if (status !== 200) throw new LiveUsageError(`GitHub returned HTTP ${status}`);
     return {
       limits: parseCopilotQuota(body),
@@ -755,6 +782,26 @@ interface Entry extends LiveReading {
   rateLimits: number;
 }
 
+const NO_READING: LiveReading = {
+  limits: null,
+  plan: null,
+  checkedAt: null,
+  error: null,
+  retryAt: null,
+};
+
+/** Why a person's usage can't be read, or null when it can. */
+function personalProblem(config: LiveUsageConfig): string | null {
+  if (config.source !== "copilot") return "Only Copilot usage can be read for a person";
+  return config.token?.trim() ? null : NO_PERSON_TOKEN;
+}
+
+/** Names a person's cached reading by their token, without keeping the token. */
+const personKey = (config: LiveUsageConfig) =>
+  createHash("sha256")
+    .update(config.token?.trim() ?? "")
+    .digest("hex");
+
 export function defaultReaders(): Record<LiveUsageSource, LiveReader> {
   return {
     copilot: copilotReader(),
@@ -777,10 +824,16 @@ function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): 
   return Promise.race([work(controller.signal), timeout]).finally(() => clearTimeout(timer));
 }
 
-/** Caches each account's provider usage so the dashboard and router can read it cheaply. */
+/**
+ * Caches each account's provider usage so the dashboard and router can read it cheaply. One
+ * instance can serve the host and many people: a person's reading is kept under their own token.
+ */
 export class LiveUsage {
   private readonly readers: Partial<Record<LiveUsageSource, LiveReader>>;
+  /** The host's readings, by account id. */
   private readonly entries = new Map<string, Entry>();
+  /** People's readings, by personKey. */
+  private readonly people = new Map<string, Entry>();
   private readonly ttlMs: number;
   private readonly sourceTtlMs: Partial<Record<LiveUsageSource, number>>;
   private readonly maxBackoffMs: number;
@@ -824,13 +877,14 @@ export class LiveUsage {
     const source = account.liveUsage?.source;
     const reader = source ? this.readers[source] : undefined;
     if (!reader) return Promise.resolve();
+    const personal = isPersonal(account.liveUsage) ? account.liveUsage : null;
+    if (personal && personalProblem(personal)) return Promise.resolve();
     const now = this.now();
-    const entry = this.entries.get(account.id) ?? {
-      limits: null,
-      plan: null,
-      checkedAt: null,
-      error: null,
-      retryAt: null,
+    if (personal) this.dropOldPeople(now);
+    const entries = personal ? this.people : this.entries;
+    const key = personal ? personKey(personal) : account.id;
+    const entry = entries.get(key) ?? {
+      ...NO_READING,
       attemptedAt: -Infinity,
       pending: null,
       rateLimits: 0,
@@ -841,7 +895,7 @@ export class LiveUsage {
     if (!force && now - entry.attemptedAt < ttl) return Promise.resolve();
 
     entry.attemptedAt = now;
-    this.entries.set(account.id, entry);
+    entries.set(key, entry);
     const timeoutMs = this.sourceTimeoutMs[source as LiveUsageSource] ?? this.timeoutMs;
     entry.pending = withTimeout((signal) => reader(account, signal), timeoutMs)
       .then(
@@ -854,7 +908,8 @@ export class LiveUsage {
           entry.rateLimits = 0;
         },
         (error: unknown) => {
-          entry.error = error instanceof Error ? error.message : "Could not read usage";
+          const message = error instanceof Error ? error.message : "Could not read usage";
+          entry.error = redactKeys(message, [personal?.token]);
           entry.retryAt = null;
           if (error instanceof RateLimitError) {
             entry.rateLimits += 1;
@@ -871,9 +926,32 @@ export class LiveUsage {
     return entry.pending;
   }
 
-  get(accountId: string): LiveReading {
-    const entry = this.entries.get(accountId);
-    if (!entry) return { limits: null, plan: null, checkedAt: null, error: null, retryAt: null };
+  /** Forgets people not read for a while, so tokens that were replaced don't pile up. */
+  private dropOldPeople(now: number): void {
+    for (const [key, entry] of this.people) {
+      const lastUsed = Math.max(entry.attemptedAt, entry.retryAt ?? -Infinity);
+      if (!entry.pending && now - lastUsed >= Math.max(this.maxAgeMs, this.ttlMs)) {
+        this.people.delete(key);
+      }
+    }
+  }
+
+  /**
+   * The last reading. Pass the account wherever a person may be running: an id finds only the
+   * host's reading, while an account from forUser finds that person's own, or nothing.
+   */
+  get(account: string | Account): LiveReading {
+    let entry: Entry | undefined;
+    if (typeof account === "string") {
+      entry = this.entries.get(account);
+    } else if (isPersonal(account.liveUsage)) {
+      const error = personalProblem(account.liveUsage);
+      if (error) return { ...NO_READING, error };
+      entry = this.people.get(personKey(account.liveUsage));
+    } else if (account.liveUsage) {
+      entry = this.entries.get(account.id);
+    }
+    if (!entry) return { ...NO_READING };
     const now = this.now();
     const recent = entry.checkedAt !== null && now - entry.checkedAt < this.maxAgeMs;
     return {
