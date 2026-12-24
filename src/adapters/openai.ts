@@ -2,13 +2,36 @@ import { applyEffort } from "../effort.ts";
 import { isLocalBackend } from "../local-servers.ts";
 import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
-import type { Adapter, GenerateInput } from "../types.ts";
+import type { Adapter, GenerateInput, OutputEvent } from "../types.ts";
 import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
 
 interface StreamChunk {
   choices?: { delta?: { content?: string | null; refusal?: string | null } }[];
-  usage?: { prompt_tokens?: number; completion_tokens?: number } | null;
+  usage?: ChunkUsage | null;
   error?: { message?: string };
+}
+
+/** The input tokens that were read from the cache or written to it are part of prompt_tokens. */
+interface ChunkUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number | null;
+    cache_write_tokens?: number | null;
+  } | null;
+}
+
+/** The counts the host gave. A cache count it left out stays unset: unknown, not none. */
+function usageEvent(usage: ChunkUsage): OutputEvent {
+  const cached = usage.prompt_tokens_details?.cached_tokens;
+  const written = usage.prompt_tokens_details?.cache_write_tokens;
+  return {
+    type: "usage",
+    inputTokens: usage.prompt_tokens ?? 0,
+    outputTokens: usage.completion_tokens ?? 0,
+    ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
+    ...(typeof written === "number" ? { cacheWriteTokens: written } : {}),
+  };
 }
 
 function buildMessages({ messages, attachments, instructions }: GenerateInput): unknown[] {
@@ -93,13 +116,7 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       const { content: text, refusal } = chunk.choices?.[0]?.delta ?? {};
       if (refusal) refused = true;
       if (text) yield { type: "text", text };
-      if (chunk.usage) {
-        yield {
-          type: "usage",
-          inputTokens: chunk.usage.prompt_tokens ?? 0,
-          outputTokens: chunk.usage.completion_tokens ?? 0,
-        };
-      }
+      if (chunk.usage) yield usageEvent(chunk.usage);
     }
     // With a reply schema, OpenAI sends a refusal apart from the reply, which is then empty.
     if (refused) throw new BackendError("refused", `${backend.label} declined this request`);
