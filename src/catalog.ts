@@ -164,6 +164,9 @@ export class ConnectError extends Error {
   }
 }
 
+/** Whether an HTTP status means the provider is down or busy, rather than refusing. */
+export const isOutage = (status: number) => status === 429 || status >= 500;
+
 export type FetchFn = typeof fetch;
 
 export interface CheckOptions {
