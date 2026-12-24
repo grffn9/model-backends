@@ -97,7 +97,9 @@ const AGY_DENY_ALL_TOOLS = JSON.stringify({
 });
 /**
  * Codex has no single switch for tools, so every default-on feature that gives the model a tool
- * is turned off. Set with -c rather than --disable, which fails on a name a later release drops.
+ * is turned off. Set with -c rather than --disable, which fails on a name a release doesn't have
+ * (still so in 0.180.0). From 0.178.0, -c takes only the names that release knew, these among them,
+ * so a feature added here later may need --disable.
  */
 const CODEX_TOOL_FEATURES = [
   "shell_tool",
@@ -307,6 +309,8 @@ export function buildInvocation(
     }
     case "codex":
       // -c values that aren't valid TOML are read as plain strings, so no quotes are needed.
+      // Newer releases call -c deprecated, but their flags for these settings (--effort,
+      // --service-tier and --web-search) came in 0.180.0, and an older CLI fails on them.
       // `exec resume` takes the run's options as its own, all but --color, which stays exec's.
       return {
         args: [
