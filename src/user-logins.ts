@@ -1,5 +1,5 @@
 import { COPILOT_TOKEN_ENV } from "./github-device.ts";
-import type { Account, Backend, Connections } from "./types.ts";
+import type { Account, Backend, Connections, LiveUsageConfig } from "./types.ts";
 
 /**
  * Running one person on the AI they connected, in an app several people share: their own API
@@ -16,6 +16,11 @@ export interface UserAi {
   claudeConfigDir?: string;
   /** Their GitHub token for the copilot CLI, from the device flow or pasted. */
   copilotToken?: string;
+  /**
+   * The person agreed to have their Copilot plan's usage read with copilotToken. Off unless this
+   * is true. Ask them first: running copilot for them doesn't cover it.
+   */
+  copilotUsage?: boolean;
 }
 
 /** The host's Claude sign-ins, which would win over a person's CLAUDE_CONFIG_DIR. */
@@ -96,12 +101,24 @@ function bind(backend: Backend, user: UserAi): Backend | null {
   };
 }
 
+/** Copilot usage read as this person, or undefined without their consent or their token. */
+function ownUsage(shared: LiveUsageConfig | undefined, user: UserAi): LiveUsageConfig | undefined {
+  if (shared?.source !== "copilot" || user.copilotUsage !== true) return undefined;
+  if (!present(user.copilotToken)) return undefined;
+  const own: LiveUsageConfig = { source: "copilot", person: true };
+  // Apps print accounts and send them to pages, so the token doesn't travel with a copy.
+  Object.defineProperty(own, "token", { value: user.copilotToken.trim(), enumerable: false });
+  return own;
+}
+
 /**
  * The connections one person runs on: only the backends their own keys and logins open, each
  * bound to them, so nothing falls back to the host's keys, CLI sign-ins or `ant auth login`.
  * Codex and Antigravity backends are left out, since their plans can't be shared this way.
  * Accounts lose liveUsage, whose readers would show the host's numbers (or read the person's
- * credential); caps you set under limits still apply, counted per ledger.
+ * Claude credential, which Anthropic's terms rule out). Copilot's stays when the person agreed
+ * (`copilotUsage: true`), read with their token alone: pass the account to LiveUsage.get, since
+ * its id is the host's too. Caps you set under limits still apply, counted per ledger.
  */
 export function forUser(connections: Connections, user: UserAi): Connections {
   const backends = connections.backends
@@ -113,6 +130,8 @@ export function forUser(connections: Connections, user: UserAi): Connections {
     if (!used.has(id)) continue;
     const own: Account = { ...account };
     delete own.liveUsage;
+    const usage = ownUsage(account.liveUsage, user);
+    if (usage) own.liveUsage = usage;
     accounts.set(id, own);
   }
   return { accounts, backends };

@@ -92,7 +92,7 @@ function skipReason(backend: Backend, options: FallbackOptions, now: number): st
     }
   }
   if (account && options.live) {
-    const limits = options.live.get(account.id).limits;
+    const limits = options.live.get(account).limits;
     if (limits) {
       if (providerHeadroom(limits) <= 0) return "The provider reports no usage left";
       const own = modelHeadroom(limits, backend.model);

@@ -162,11 +162,23 @@ const own = forUser(connections, {
   keys: { OPENROUTER_API_KEY: user.openrouterKey },
   claudeConfigDir: user.claudeFolder,
   copilotToken: user.githubToken,
+  copilotUsage: user.agreedToCopilotUsage, // optional: read their Copilot usage too
 });
 // own.backends are only the ones those open, each bound to them; nothing falls back to the host.
 ```
 
 `forUser` binds each API backend to the person's key (`backend.apiKey`, which config files can't set) and each CLI backend to their login (`backend.login`): Claude Code gets their `CLAUDE_CONFIG_DIR`, with the host's `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` removed, and copilot gets their token as `COPILOT_GITHUB_TOKEN`, which it reads before `GH_TOKEN` and `GITHUB_TOKEN`, with those two removed. Codex and Antigravity backends are left out, and accounts lose `liveUsage`, since the readers would show the host's numbers; caps under `limits` still apply.
+
+Copilot usage is the exception, and only with the person's consent. Ask them, then pass `copilotUsage: true`: a Copilot account with `liveUsage: { source: copilot }` keeps it, read with their `copilotToken` alone. If GitHub refuses that token, the reading has an error and no numbers; the host's `GH_TOKEN` or `gh` sign-in is never tried. GitHub doesn't document the endpoint this reads, and may not accept every kind of token there.
+
+```ts
+const live = new LiveUsage(defaultReaders()); // one can serve the host and everyone else
+const account = own.accounts.get("copilot");
+await live.refresh([...own.accounts.values()]);
+if (account) live.get(account); // the account, not its id: an id finds only the host's reading
+```
+
+Each person's reading is cached under a hash of their token, in memory only, so nobody gets another's. The token is a non-enumerable field of the account's `liveUsage`: it is left out when the account is printed, copied or sent to a page, and such a copy reads nothing. A reader of your own must use `account.liveUsage.token` whenever `account.liveUsage.person` is set. Claude usage stays off for people, since reading it means reading their Claude credential, which [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance) rule out.
 
 ### Plans, and what their providers allow
 

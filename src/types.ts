@@ -41,6 +41,16 @@ export interface LiveUsageConfig {
    * Empty means the CLI's default, ~/.claude or ~/.codex.
    */
   configDir?: string;
+  /**
+   * Set at run time by forUser and never read from a config file: this usage is one person's own,
+   * so it is read with `token` or not at all, never with a sign-in of the host's.
+   */
+  person?: boolean;
+  /**
+   * That person's GitHub token, for Copilot. forUser makes it non-enumerable, so printing,
+   * copying or sending the account leaves it out; the copy then reads nothing.
+   */
+  token?: string;
 }
 
 /** Something that pays for tokens: a subscription, a metered API key or a free tier. */
