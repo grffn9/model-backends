@@ -1176,6 +1176,48 @@ test("Gemini usage is a running total, kept when a chunk leaves a count out", as
   ]);
 });
 
+test("Gemini usage has the cached input it reports, out of the input tokens", async () => {
+  process.env.TEST_KEY = "key";
+  const usageFor = async (...chunks: string[]) => {
+    globalThis.fetch = (async () => sseResponse(chunks)) as unknown as typeof fetch;
+    return usageOf(await drain(geminiAdapter, geminiBackend));
+  };
+  const counts = { type: "usage", inputTokens: 1000, outputTokens: 5 };
+  const reported = { promptTokenCount: 1000, candidatesTokenCount: 5 };
+  // promptTokenCount includes cached tokens, so they are never added to it. A later chunk that
+  // leaves the count out keeps it.
+  assert.deepEqual(
+    await usageFor(
+      geminiChunk("Hel", { ...reported, cachedContentTokenCount: 800 }),
+      geminiChunk("lo", reported, "STOP"),
+    ),
+    [
+      { ...counts, cachedInputTokens: 800 },
+      { ...counts, cachedInputTokens: 800 },
+    ],
+  );
+  // A reported 0 is a count, while a missing one is unknown.
+  assert.deepEqual(await usageFor(geminiChunk("Hi", { ...reported, cachedContentTokenCount: 0 })), [
+    { ...counts, cachedInputTokens: 0 },
+  ]);
+  assert.deepEqual(await usageFor(geminiChunk("Hi", reported)), [counts]);
+});
+
+test("a Gemini safety stop reports the cached part of the prompt it is billed for", async () => {
+  process.env.TEST_KEY = "key";
+  globalThis.fetch = (async () =>
+    sseResponse([
+      geminiChunk(
+        "",
+        { promptTokenCount: 1000, cachedContentTokenCount: 800, candidatesTokenCount: 9 },
+        "SAFETY",
+      ),
+    ])) as unknown as typeof fetch;
+  assert.deepEqual(await drainFailing(geminiAdapter, geminiBackend, "refused"), [
+    { type: "usage", inputTokens: 1000, outputTokens: 0, cachedInputTokens: 800 },
+  ]);
+});
+
 test("a Gemini safety stop reports the prompt and the output before it", async () => {
   process.env.TEST_KEY = "key";
   globalThis.fetch = (async () =>
@@ -1357,7 +1399,15 @@ test(
       ]),
     );
     const events = await cancelAtUsage(anthropicAdapter, claudeBackend);
-    assert.deepEqual(events, [{ type: "usage", inputTokens: 123, outputTokens: 1 }]);
+    assert.deepEqual(events, [
+      {
+        type: "usage",
+        inputTokens: 123,
+        outputTokens: 1,
+        cachedInputTokens: 20,
+        cacheWriteTokens: 100,
+      },
+    ]);
   },
 );
 
@@ -1381,10 +1431,48 @@ test("Claude usage is a running total, kept when a message_delta leaves a count 
   );
   const events = await drain(anthropicAdapter, claudeBackend);
   assert.deepEqual(usageOf(events), [
-    { type: "usage", inputTokens: 23, outputTokens: 1 },
-    { type: "usage", inputTokens: 23, outputTokens: 5 },
-    { type: "usage", inputTokens: 30, outputTokens: 8 },
+    { type: "usage", inputTokens: 23, outputTokens: 1, cachedInputTokens: 20 },
+    { type: "usage", inputTokens: 23, outputTokens: 5, cachedInputTokens: 20 },
+    { type: "usage", inputTokens: 30, outputTokens: 8, cachedInputTokens: 20 },
   ]);
+});
+
+test("Claude usage has the cache reads and writes it reports, out of the input tokens", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const usageFor = async (cache: Record<string, number | null>) => {
+    fakeClaudeApi(
+      200,
+      [],
+      claudeSse([
+        claudeStart({ input_tokens: 50, output_tokens: 1 }),
+        ...claudeText("Hi"),
+        {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: { output_tokens: 5, ...cache },
+        },
+        { type: "message_stop" },
+      ]),
+    );
+    return usageOf(await drain(anthropicAdapter, claudeBackend)).at(-1);
+  };
+  // input_tokens leaves both out, so they are added to it.
+  assert.deepEqual(
+    await usageFor({ cache_read_input_tokens: 800, cache_creation_input_tokens: 150 }),
+    {
+      type: "usage",
+      inputTokens: 1000,
+      outputTokens: 5,
+      cachedInputTokens: 800,
+      cacheWriteTokens: 150,
+    },
+  );
+  // A reported 0 is a count, while a missing one is unknown.
+  assert.deepEqual(
+    await usageFor({ cache_read_input_tokens: 0, cache_creation_input_tokens: null }),
+    { type: "usage", inputTokens: 50, outputTokens: 5, cachedInputTokens: 0 },
+  );
+  assert.deepEqual(await usageFor({}), { type: "usage", inputTokens: 50, outputTokens: 5 });
 });
 
 test("a Claude refusal reports the tokens it is billed for", async () => {

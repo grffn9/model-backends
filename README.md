@@ -121,7 +121,7 @@ Pass `cliSettings` with `folder` to give an agent run settings of its own, used 
 
 Every adapter yields a `usage` event with the tokens its provider reported: `inputTokens` (cache reads and writes included) and `outputTokens` (reasoning included), plus `cachedInputTokens`, `cacheWriteTokens`, `reasoningTokens`, `costUsd` and Copilot AI `credits` where the provider gives them. A call with no `usage` event reported nothing, so any count for it is a guess.
 
-An OpenAI-compatible host's cache counts come from `prompt_tokens_details` (`cached_tokens` and `cache_write_tokens`), which are part of its `prompt_tokens`. The Claude and Gemini API adapters don't report theirs yet; Claude's are in `inputTokens` all the same.
+An OpenAI-compatible host's cache counts come from `prompt_tokens_details` (`cached_tokens` and `cache_write_tokens`), which are part of its `prompt_tokens`. The Claude API's are `cache_read_input_tokens` and `cache_creation_input_tokens`, which its `input_tokens` leaves out, so the adapter adds them to `inputTokens`. The Gemini API's cached count is `cachedContentTokenCount`, part of its `promptTokenCount`; it reports no cache writes.
 
 | CLI         | Where its usage comes from                                                                                                            |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------- |
