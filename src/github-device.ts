@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { ConnectError, USER_AGENT } from "./catalog.ts";
+import { ConnectError, USER_AGENT, isOutage } from "./catalog.ts";
 import type { FetchFn } from "./catalog.ts";
 
 /**
@@ -21,6 +21,8 @@ export const GITHUB_TOKEN_ENVS = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TO
 /** An expiring token is refreshed this long before it runs out. */
 export const REFRESH_EARLY_MS = 5 * 60_000;
 const TIMEOUT_MS = 10_000;
+/** While GitHub can't be reached, the wait between polls doubles up to this. */
+const MAX_BACKOFF_MS = 60_000;
 
 export interface GitHubApp {
   clientId: string;
@@ -60,6 +62,7 @@ async function githubPost(
   form: Record<string, string>,
   fetchFn: FetchFn = fetch,
 ): Promise<Record<string, unknown>> {
+  const unreachable = "Couldn't reach GitHub: try again";
   let response: Response;
   try {
     response = await fetchFn(url, {
@@ -73,14 +76,26 @@ async function githubPost(
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch {
-    throw new ConnectError("unreachable", "Couldn't reach GitHub: try again");
+    throw new ConnectError("unreachable", unreachable);
   }
   if (!response.ok) {
     await response.body?.cancel();
+    if (isOutage(response.status)) {
+      throw new ConnectError(
+        "unreachable",
+        `GitHub couldn't answer (HTTP ${response.status}): try again`,
+      );
+    }
     throw new ConnectError("refused", `GitHub refused the sign-in (HTTP ${response.status})`);
   }
+  let text: string;
   try {
-    const data: unknown = await response.json();
+    text = await response.text();
+  } catch {
+    throw new ConnectError("unreachable", unreachable);
+  }
+  try {
+    const data: unknown = JSON.parse(text);
     return data && typeof data === "object" ? (data as Record<string, unknown>) : {};
   } catch {
     return {};
@@ -124,7 +139,8 @@ export async function startDeviceSignIn(
 /**
  * Asks GitHub once whether the person finished. Pending answers carry the interval to wait,
  * which GitHub raises with slow_down. A ConnectError when they declined ("denied"), the code
- * expired ("expired") or GitHub refused it.
+ * expired ("expired") or GitHub refused it ("refused"), and when GitHub is down or busy
+ * ("unreachable"), after which the same code can be polled again.
  */
 export async function pollDeviceSignIn(
   app: GitHubApp,
@@ -159,8 +175,10 @@ export async function pollDeviceSignIn(
 }
 
 /**
- * Polls until the person finishes, waiting GitHub's interval between polls. For a CLI or a
- * background job; a web app polls with pollDeviceSignIn from the page instead.
+ * Polls until the person finishes, waiting GitHub's interval between polls. While GitHub can't
+ * be reached it keeps polling, less and less often (RFC 8628 section 3.5), until the code
+ * expires or the signal aborts. For a CLI or a background job; a web app polls with
+ * pollDeviceSignIn from the page instead.
  */
 export async function waitForDeviceSignIn(
   app: GitHubApp,
@@ -175,15 +193,25 @@ export async function waitForDeviceSignIn(
   const now = options.now ?? Date.now;
   const wait = options.wait ?? ((ms: number) => sleep(ms, undefined, { signal: options.signal }));
   let interval = sign.interval;
+  let delay = interval * 1000;
   for (;;) {
-    await wait(interval * 1000);
-    const poll = await pollDeviceSignIn(
-      app,
-      { ...sign, interval },
-      { now: now(), ...(options.fetch ? { fetch: options.fetch } : {}) },
-    );
+    await wait(delay);
+    options.signal?.throwIfAborted();
+    let poll: DevicePoll;
+    try {
+      poll = await pollDeviceSignIn(
+        app,
+        { ...sign, interval },
+        { now: now(), ...(options.fetch ? { fetch: options.fetch } : {}) },
+      );
+    } catch (error) {
+      if (!(error instanceof ConnectError) || error.kind !== "unreachable") throw error;
+      delay = Math.max(interval * 1000, Math.min(delay * 2, MAX_BACKOFF_MS));
+      continue;
+    }
     if (poll.state === "connected") return poll.token;
     interval = poll.interval;
+    delay = interval * 1000;
   }
 }
 

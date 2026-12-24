@@ -15,6 +15,7 @@ import {
   OpenRouterSignIns,
   SIGN_IN_TTL_MS,
   codeChallenge,
+  exchangeOpenRouterCode,
   startOpenRouterSignIn,
 } from "../src/openrouter-sign-in.ts";
 import { fakeFetch } from "./helpers.ts";
@@ -94,6 +95,22 @@ test("OpenRouter refusing the code, or sending no key, is an error", async () =>
   await assert.rejects(run.signIns.finish("c", run.state), isKind("unreachable"));
   run = start(fakeFetch(() => ({ json: { key: KEY } })).fetch);
   await assert.rejects(run.signIns.finish("bad code!", run.state), /no sign-in code/);
+});
+
+test("OpenRouter being down or busy is unreachable, not a refusal", async () => {
+  for (const [status, kind] of [
+    [429, "unreachable"],
+    [500, "unreachable"],
+    [503, "unreachable"],
+    [400, "refused"],
+    [403, "refused"],
+  ] as const) {
+    const { fetch } = fakeFetch(() => ({ status, json: {} }));
+    await assert.rejects(
+      exchangeOpenRouterCode("code-123", "verifier", { fetch }),
+      (error: ConnectError) => error.kind === kind && error.message.includes(`HTTP ${status}`),
+    );
+  }
 });
 
 const APP = { clientId: "Iv1.test", clientSecret: "shh" };
@@ -186,6 +203,103 @@ test("waiting polls at GitHub's interval until the person finishes", async () =>
   );
   assert.deepEqual(token, { accessToken: "gho_done" });
   assert.deepEqual(waits, [5000, 5000, 10000]);
+});
+
+test("GitHub being down or busy is unreachable, not a refusal", async () => {
+  for (const [status, kind] of [
+    [429, "unreachable"],
+    [500, "unreachable"],
+    [502, "unreachable"],
+    [400, "refused"],
+    [404, "refused"],
+  ] as const) {
+    const { fetch } = fakeFetch(() => ({ status, json: {} }));
+    await assert.rejects(
+      startDeviceSignIn(APP, { fetch }),
+      (error: ConnectError) => error.kind === kind && error.message.includes(`HTTP ${status}`),
+    );
+  }
+});
+
+const SIGN = {
+  userCode: "x",
+  verificationUri: "x",
+  deviceCode: "dev-1",
+  interval: 5,
+  expiresAt: 900_000,
+};
+
+/** Waits for a sign-in on a fake clock, which each wait moves on. */
+function waitOnFakeClock(fetchFn: typeof fetch, signal?: AbortSignal) {
+  let now = 0;
+  const waits: number[] = [];
+  const done = waitForDeviceSignIn(APP, SIGN, {
+    fetch: fetchFn,
+    now: () => now,
+    wait: async (ms) => {
+      waits.push(ms);
+      now += ms;
+    },
+    ...(signal ? { signal } : {}),
+  });
+  return { done, waits };
+}
+
+test("waiting backs off through an outage, then returns to GitHub's interval", async () => {
+  const replies = [
+    new TypeError("fetch failed"),
+    { status: 502, json: {} },
+    { status: 429, json: {} },
+    { json: { error: "authorization_pending" } },
+    { json: { access_token: "gho_done" } },
+  ];
+  const fake = fakeFetch((_request, index) => replies[index] ?? { status: 500, json: {} });
+  const { done, waits } = waitOnFakeClock(fake.fetch);
+  assert.deepEqual(await done, { accessToken: "gho_done" });
+  assert.deepEqual(waits, [5000, 10_000, 20_000, 40_000, 5000]);
+});
+
+test("waiting goes on when the connection drops partway through an answer", async () => {
+  let polls = 0;
+  const { done } = waitOnFakeClock(async () => {
+    polls += 1;
+    if (polls > 1) return Response.json({ access_token: "gho_done" });
+    const dropped = new ReadableStream({
+      start: (controller) => controller.error(new TypeError("terminated")),
+    });
+    return new Response(dropped);
+  });
+  assert.deepEqual(await done, { accessToken: "gho_done" });
+});
+
+test("an outage that outlasts the code ends the wait as expired, polling at least once a minute", async () => {
+  const fake = fakeFetch(() => ({ status: 503, json: {} }));
+  const { done, waits } = waitOnFakeClock(fake.fetch);
+  await assert.rejects(done, isKind("expired"));
+  assert.equal(Math.max(...waits), 60_000);
+});
+
+test("aborting ends the wait during an outage", async () => {
+  const stop = new AbortController();
+  const fake = fakeFetch((_request, index) => {
+    if (index === 1) stop.abort();
+    return { status: 503, json: {} };
+  });
+  await assert.rejects(waitOnFakeClock(fake.fetch, stop.signal).done, { name: "AbortError" });
+  assert.equal(fake.requests.length, 2);
+});
+
+test("a decline, an expired code or a refusal ends the wait at once", async () => {
+  for (const [reply, kind] of [
+    [{ json: { error: "access_denied" } }, "denied"],
+    [{ json: { error: "expired_token" } }, "expired"],
+    [{ json: { error: "incorrect_client_credentials" } }, "refused"],
+    [{ status: 404, json: {} }, "refused"],
+  ] as const) {
+    const fake = fakeFetch(() => reply);
+    await assert.rejects(waitOnFakeClock(fake.fetch).done, isKind(kind));
+    assert.equal(fake.requests.length, 1);
+  }
 });
 
 test("an expiring token is refreshed with the client secret, close to its expiry only", async () => {
