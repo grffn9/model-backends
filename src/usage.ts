@@ -15,8 +15,14 @@ const ROLLING_MS: Record<Exclude<LimitWindow, "month">, number> = {
 /** How long to wait for another process that is writing to the same file. */
 const BUSY_MS = 5_000;
 
-/** Calls that consumed quota. Failed calls with no output are logged but not counted. */
-const COUNTED = "('ok','partial')";
+/**
+ * Calls that count toward caps. One stopped or refused before it answered counts, as a request too,
+ * only if its provider reported usage: with none reported, or zeros, it used no quota. Other
+ * failures are logged but not counted.
+ */
+const COUNTED = `(status IN ('ok','partial')
+  OR (status IN ('cancelled','timeout','refused') AND estimated = 0
+      AND (input_tokens + output_tokens > 0 OR usd > 0)))`;
 /** Calls that consumed quota, or may have: a call cut off can be billed for what it had used. */
 const MAY_HAVE_COST = "('ok','partial','cancelled','timeout')";
 
@@ -291,7 +297,7 @@ export class UsageLedger {
     const query = this.db.prepare(
       `SELECT SUM(weight) AS requests, SUM(input_tokens + output_tokens) AS tokens,
               SUM(usd) AS usd, MIN(ts) AS oldest
-       FROM calls WHERE account = ? AND ts >= ? AND status IN ${COUNTED}`,
+       FROM calls WHERE account = ? AND ts >= ? AND ${COUNTED}`,
     );
     const limits: LimitUsage[] = [];
     for (const rule of account.limits) {

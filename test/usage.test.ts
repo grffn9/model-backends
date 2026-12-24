@@ -48,6 +48,48 @@ test("failed calls with no output do not consume quota", () => {
   ledger.close();
 });
 
+for (const status of ["cancelled", "timeout", "refused"]) {
+  test(`a ${status} call that reported usage counts toward every cap, and sets the reset`, () => {
+    const ledger = new UsageLedger(":memory:");
+    const account = makeAccount("main", {
+      limits: [{ window: "day", requests: 10, tokens: 100, usd: 10 }],
+    });
+    const stopped = NOW - 3_600_000;
+    ledger.record(call({ status, ts: stopped, usd: 5 }));
+    ledger.record(call({ usd: 1 }));
+    assert.deepEqual(
+      ledger
+        .headroom(account, NOW)
+        .limits.map(({ metric, used, resetsAt }) => ({ metric, used, resetsAt })),
+      [
+        { metric: "requests", used: 2, resetsAt: stopped + 86_400_000 },
+        { metric: "tokens", used: 60, resetsAt: stopped + 86_400_000 },
+        { metric: "usd", used: 6, resetsAt: stopped + 86_400_000 },
+      ],
+    );
+    ledger.close();
+  });
+
+  test(`a ${status} call that reported no usage, or none billed, uses no quota`, () => {
+    const ledger = new UsageLedger(":memory:");
+    const account = makeAccount("main", {
+      limits: [{ window: "day", requests: 10, tokens: 100, usd: 10 }],
+    });
+    const none = { status, inputTokens: 0, outputTokens: 0 };
+    ledger.record(call({ ...none, estimated: true }));
+    ledger.record(call(none));
+    // A guess isn't a report, whatever its size.
+    ledger.record(call({ status, usd: 5, estimated: true }));
+    const { headroom, limits } = ledger.headroom(account, NOW);
+    assert.equal(headroom, 1);
+    assert.deepEqual(
+      limits.map((limit) => limit.resetsAt),
+      [null, null, null],
+    );
+    ledger.close();
+  });
+}
+
 test("the tightest limit sets headroom, across requests, tokens and dollars", () => {
   const ledger = new UsageLedger(":memory:");
   const account = makeAccount("main", {
