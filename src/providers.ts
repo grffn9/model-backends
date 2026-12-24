@@ -1,6 +1,8 @@
 import { checkBackend, lookupOnce } from "./availability.ts";
 import { PROVIDER_CATALOG } from "./catalog.ts";
 import type { CatalogId, ConnectMethod } from "./catalog.ts";
+import { isSecretName } from "./redact.ts";
+import { withoutSecrets } from "./secret-env.ts";
 import type { Account, Backend, Connections } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
@@ -109,6 +111,15 @@ export interface ProviderDeps {
   platform: NodeJS.Platform;
 }
 
+/**
+ * Whether a needed variable's value must stay hidden: its name says it is a secret, or child
+ * processes don't get it. Those also lose a few sign-in folders, whose paths are shown.
+ */
+function isHidden(name: string): boolean {
+  if (isSecretName(name)) return true;
+  return !/_DIR$/i.test(name) && !(name in withoutSecrets({ [name]: "" }));
+}
+
 const unique = <T>(values: T[]) => [...new Set(values)];
 
 /** The catalog provider an account's backends connect through: a plan's CLI, or a key. */
@@ -151,10 +162,12 @@ export function describeProviders(config: Connections, deps: ProviderDeps): Prov
       checkBackend(backend, deps.env, hasCommand, deps.serverReason),
     );
     const ready = checks.filter((check) => check.available).length;
-    const keyNames = unique(backends.flatMap((backend) => backend.apiKeyEnv ?? []));
-    const folderNames = unique(backends.flatMap((backend) => backend.requiresEnv)).filter(
-      (name) => !keyNames.includes(name),
-    );
+    const needed = unique(backends.flatMap((backend) => backend.requiresEnv));
+    const keyNames = unique([
+      ...backends.flatMap((backend) => backend.apiKeyEnv ?? []),
+      ...needed.filter(isHidden),
+    ]);
+    const folderNames = needed.filter((name) => !keyNames.includes(name));
     // Claude Code on an Anthropic-compatible host signs in with that host's key, not its own.
     const command = backends.find(
       (backend) => backend.command && !(backend.adapter === "claude-cli" && backend.baseUrl),

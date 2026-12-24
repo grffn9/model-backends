@@ -106,6 +106,9 @@ function skipReason(backend: Backend, options: FallbackOptions, now: number): st
  * Runs a prompt on the first backend that can take it, falling back to the next on a limit,
  * a sign-in problem or an outage. A limit pauses the account (or, for limitScope "model", the
  * model) until the provider's reset time, so later runs skip it too.
+ *
+ * Aborting the signal ends the run as cancelled. A caller can also just stop reading: the call
+ * under way is closed and recorded with the usage it had reported.
  */
 export async function* runWithFallback(options: FallbackOptions): AsyncGenerator<RunEvent> {
   const env = options.env ?? process.env;
@@ -118,6 +121,7 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
   let lastError: BackendError | null = null;
 
   for (const backend of options.backends) {
+    if (signal.aborted) throw cancelled();
     const check = checkBackend(backend, env, hasCommand);
     const reason = check.available ? skipReason(backend, options, now()) : check.reason;
     const adapter = options.adapters[backend.adapter];
@@ -132,8 +136,12 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
     }
 
     yield { type: "attempt", backend: backend.id, label: backend.label };
+    // The caller may have aborted while it held that event.
+    if (signal.aborted) throw cancelled();
     const started = now();
     let sent = false;
+    // True while the caller holds an event. If it stops reading, the code after the yield never runs.
+    let held = false;
     let usage: TokenUsage | null = null;
     // Each backend gets the level nearest the one asked for, or none if it takes no setting.
     const effort = input.effort && nearestEffort(backend, input.effort);
@@ -145,17 +153,25 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
           continue;
         }
         if (event.type === "text" || event.type === "image") sent = true;
+        held = true;
         yield event;
+        held = false;
       }
+      // An adapter may stop on an abort without an error, leaving its answer cut short.
+      if (signal.aborted) throw cancelled();
     } catch (error) {
-      const failure = redactError(
+      // The caller has gone and the adapter failed to close, so there is no one to tell.
+      if (held) return;
+      const thrown = redactError(
         error instanceof BackendError
           ? error
           : new BackendError("unavailable", error instanceof Error ? error.message : "Failed"),
         keys,
       );
+      const failure = signal.aborted && thrown.kind !== "cancelled" ? cancelled() : thrown;
       record(options, backend, effort, sent ? "partial" : failure.kind, usage, now() - started);
-      if (failure.kind === "rate_limit") pause(options, backend, failure, now());
+      // A limit the provider reported holds for later runs, even if this one was cancelled.
+      if (thrown.kind === "rate_limit") pause(options, backend, thrown, now());
       if (!FALLS_BACK.has(failure.kind)) throw failure;
       lastError = failure;
       input = forOtherBackends(input);
@@ -167,6 +183,10 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
         restart: sent,
       };
       continue;
+    } finally {
+      if (held) {
+        record(options, backend, effort, sent ? "partial" : "cancelled", usage, now() - started);
+      }
     }
 
     const latencyMs = now() - started;
@@ -185,7 +205,12 @@ export async function* runWithFallback(options: FallbackOptions): AsyncGenerator
     return;
   }
 
+  if (signal.aborted) throw cancelled();
   throw lastError ?? new BackendError("unavailable", "No backend is available");
+}
+
+function cancelled(): BackendError {
+  return new BackendError("cancelled", "Request cancelled");
 }
 
 /** A usage event's counts, without its type. */

@@ -113,6 +113,43 @@ test("a sign-in folder is shown with its path, and the sign-in command uses it",
   );
 });
 
+test("a needed variable that holds a secret is reported as a key, never with its value", () => {
+  const names = [
+    "COPILOT_GITHUB_TOKEN",
+    "gh_token",
+    "PROXY_PASSWORD",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "ANTHROPIC_CUSTOM_HEADERS",
+  ];
+  for (const name of names) {
+    const config = parseConnections(
+      `accounts: { ghcp: { label: GitHub Copilot, kind: subscription } }
+backends: [{ id: c, account: ghcp, adapter: copilot, model: m, requiresEnv: [${name}] }]`,
+      {},
+    );
+    const [set] = describeProviders(config, deps({ [name]: "hidden-value" }));
+    assert.deepEqual(set?.keys, [{ name, set: true, source: "file", url: null }]);
+    assert.deepEqual(set?.folders, []);
+    assert.doesNotMatch(JSON.stringify(set), /hidden-value/);
+
+    const [unset] = describeProviders(config, deps({}));
+    assert.deepEqual(unset?.keys, [{ name, set: false, source: null, url: null }]);
+    assert.deepEqual(unset?.folders, []);
+    assert.ok(settableEnv(config).has(name), name);
+  }
+});
+
+test("a folder variable shows its path even where child processes must not see it", () => {
+  const config = parseConnections(
+    `accounts: { pro: { label: Claude Pro, kind: subscription } }
+backends: [{ id: p, account: pro, adapter: claude-cli, model: m, requiresEnv: [CLAUDE_CONFIG_DIR] }]`,
+    {},
+  );
+  const [pro] = describeProviders(config, deps({ CLAUDE_CONFIG_DIR: "/home/me/.claude-pro" }));
+  assert.deepEqual(pro?.keys, []);
+  assert.equal(pro?.folders[0]?.value, "/home/me/.claude-pro");
+});
+
 test("the Claude API is linked by an ant sign-in as well as by a key", () => {
   const config = parseConnections(small, {});
   const env = { ANTHROPIC_CONFIG_DIR: antFolder() };

@@ -291,3 +291,146 @@ test("usage reported before any output does not mark a fallback as a restart", a
   // The backend that answered reported none, so it must not inherit the failed one's.
   assert.equal(done?.type === "done" && done.inputTokens, 0);
 });
+
+/** Two backends, where the first runs the adapter given and the second would answer. */
+function cancelling(first: Adapter, signal: AbortSignal) {
+  const { adapters, calls } = scripted({
+    a: (input) => first(makeBackend({ id: "a" }), input),
+    b: replies("b"),
+  });
+  const ledger = new UsageLedger(":memory:");
+  const input = { messages: [{ role: "user" as const, content: "hi" }], attachments: [], signal };
+  const backends = [makeBackend({ id: "a" }), makeBackend({ id: "b" })];
+  return { options: { backends, adapters, ledger, input }, calls, ledger };
+}
+
+const isCancelled = (error: unknown) => error instanceof BackendError && error.kind === "cancelled";
+
+test("an aborted run ends as cancelled whatever its adapter does then", async () => {
+  const endings: (Error | null)[] = [
+    new DOMException("This operation was aborted", "AbortError"),
+    new BackendError("unavailable", "Connection closed"),
+    new BackendError("rate_limit", "Too many requests", 60_000),
+    // Stops without an error, so its answer may be cut short.
+    null,
+  ];
+  for (const ending of endings) {
+    const abort = new AbortController();
+    const { options, calls, ledger } = cancelling(async function* () {
+      yield { type: "usage", inputTokens: 5, outputTokens: 1 };
+      abort.abort();
+      if (ending) throw ending;
+    }, abort.signal);
+    await assert.rejects(run(options), isCancelled);
+    assert.deepEqual(calls, ["a"]);
+    assert.deepEqual(
+      ledger.recent().map((call) => [call.status, call.inputTokens]),
+      [["cancelled", 5]],
+    );
+    // A limit the provider reported still holds for later runs.
+    const paused = ending instanceof BackendError && ending.kind === "rate_limit";
+    const until = ledger.headroom(makeAccount("main"), NOW).cooldownUntil;
+    assert.equal(until, paused ? NOW + 60_000 : null);
+  }
+});
+
+test("an abort between two backends starts no other one", async () => {
+  // The caller aborts on the event it is given before the second backend would start.
+  for (const [at, statuses] of [
+    ["fallback", ["unavailable"]],
+    ["second attempt", ["unavailable"]],
+    ["skip", []],
+  ] as const) {
+    const abort = new AbortController();
+    const { options, calls, ledger } = cancelling(
+      (_backend, input) => fails(new BackendError("unavailable", "down"))(input),
+      abort.signal,
+    );
+    if (at === "skip") {
+      options.backends = [makeBackend({ id: "a", requiresEnv: ["A_KEY"] })];
+    }
+    await assert.rejects(async () => {
+      for await (const event of runWithFallback({ ...options, env: {}, now: () => NOW })) {
+        const second = event.type === "attempt" && event.backend === "b";
+        if (event.type === at || (at === "second attempt" && second)) abort.abort();
+      }
+    }, isCancelled);
+    assert.deepEqual(calls, at === "skip" ? [] : ["a"]);
+    assert.deepEqual(
+      ledger.recent().map((call) => call.status),
+      statuses,
+    );
+  }
+});
+
+test("a run aborted before it starts calls no backend", async () => {
+  const { options, calls, ledger } = cancelling(
+    () => replies("a")(options.input),
+    AbortSignal.abort(),
+  );
+  await assert.rejects(run(options), isCancelled);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(ledger.recent(), []);
+});
+
+/** Reads a run until an event of this type, then stops, as an app that breaks out of its loop. */
+async function readUntil(type: RunEvent["type"], adapter: Adapter) {
+  const ledger = new UsageLedger(":memory:");
+  const backend = makeBackend({ id: "a", price: { input: 2, output: 10 } });
+  for await (const event of runWithFallback({
+    backends: [backend, makeBackend({ id: "b" })],
+    adapters: { openai: adapter },
+    input: { messages: [{ role: "user", content: "hi" }], attachments: [] },
+    env: {},
+    now: () => NOW,
+    ledger,
+  })) {
+    if (event.type === type) break;
+  }
+  return ledger;
+}
+
+test("a run the caller stops reading is recorded once with the usage reported so far", async () => {
+  let closed = 0;
+  const answering = (failsToClose: boolean): Adapter =>
+    async function* () {
+      try {
+        yield { type: "usage", inputTokens: 1_000_000, outputTokens: 500_000 };
+        yield { type: "session", id: "s1" };
+        yield { type: "text", text: "half an" };
+        yield { type: "text", text: " answer" };
+      } finally {
+        closed += 1;
+        // eslint-disable-next-line no-unsafe-finally
+        if (failsToClose) throw new Error("Could not close");
+      }
+    };
+  for (const failsToClose of [false, true]) {
+    for (const [type, status] of [
+      ["session", "cancelled"],
+      ["text", "partial"],
+    ] as const) {
+      const ledger = await readUntil(type, answering(failsToClose));
+      const calls = ledger.recent();
+      assert.deepEqual(
+        calls.map((call) => [call.backend, call.status, call.usd, call.estimated]),
+        [["a", status, 7, false]],
+      );
+      const [call] = calls;
+      assert.ok(call);
+      ledger.record({ ...call, job: "job" });
+      assert.equal(ledger.jobUsage(["job"])[0]?.calls, 1);
+    }
+  }
+  assert.equal(closed, 4);
+});
+
+test("stopping where no call is under way records nothing more", async () => {
+  const answers: Adapter = (_backend, input) => replies("ok")(input);
+  const down: Adapter = (_backend, input) => fails(new BackendError("unavailable", "down"))(input);
+  const statuses = async (type: RunEvent["type"], adapter: Adapter) =>
+    (await readUntil(type, adapter)).recent().map((call) => call.status);
+  assert.deepEqual(await statuses("attempt", answers), []);
+  assert.deepEqual(await statuses("done", answers), ["ok"]);
+  assert.deepEqual(await statuses("fallback", down), ["unavailable"]);
+});
