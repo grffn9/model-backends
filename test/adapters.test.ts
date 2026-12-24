@@ -908,6 +908,26 @@ function recordBodies(reply: () => Response): Record<string, unknown>[] {
   return bodies;
 }
 
+test("OpenAI-compatible usage has the cached input its host reports, out of the input tokens", async () => {
+  process.env.TEST_KEY = "key";
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const usageFor = async (details: unknown) => {
+    const usage = { prompt_tokens: 1000, completion_tokens: 5, prompt_tokens_details: details };
+    recordBodies(() => sseResponse([JSON.stringify({ choices: [], usage }), "[DONE]"]));
+    return usageOf(await drain(openaiAdapter, backend));
+  };
+  const counts = { type: "usage", inputTokens: 1000, outputTokens: 5 };
+  // prompt_tokens includes cached tokens, so they are never added to it.
+  assert.deepEqual(await usageFor({ cached_tokens: 800, cache_write_tokens: 150 }), [
+    { ...counts, cachedInputTokens: 800, cacheWriteTokens: 150 },
+  ]);
+  // A reported 0 is a count, while a missing one is unknown.
+  assert.deepEqual(await usageFor({ cached_tokens: 0 }), [{ ...counts, cachedInputTokens: 0 }]);
+  for (const none of [undefined, null, {}, { cached_tokens: null }]) {
+    assert.deepEqual(await usageFor(none), [counts]);
+  }
+});
+
 test("OpenAI-compatible adapter sends reasoning_effort only when there is one", async () => {
   process.env.TEST_KEY = "key";
   const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
