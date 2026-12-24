@@ -224,14 +224,48 @@ test("Codex runs one tool-free turn that reads the prompt from stdin", () => {
   for (const flag of ["--skip-git-repo-check", "--ephemeral", "--ignore-user-config"]) {
     assert.ok(args.includes(flag), flag);
   }
-  for (const feature of ["shell_tool", "unified_exec", "view_image", "code_mode_host", "apps"]) {
-    assert.ok(configs.includes(`features.${feature}=false`), feature);
+  // The whole list, so a tool can't come back on unnoticed.
+  assert.deepEqual(configs, [
+    "features.shell_tool=false",
+    "features.unified_exec=false",
+    "features.view_image=false",
+    "features.sleep_tool=false",
+    "features.code_mode_host=false",
+    "features.multi_agent=false",
+    "features.apps=false",
+    "features.plugins=false",
+    "features.browser_use=false",
+    "features.computer_use=false",
+    "features.image_generation=false",
+    "features.tool_suggest=false",
+    "features.skill_search=false",
+    "features.hooks=false",
+    "web_search=disabled",
+    // Turning features.multi_agent off leaves the tools that start subagents; this removes them.
+    "agents.enabled=false",
+    // Some models default to the Fast tier, which spends credits twice as fast.
+    "service_tier=default",
+  ]);
+});
+
+test("Codex settings avoid flags that older CLIs, or a dropped feature name, would fail on", () => {
+  const backend = makeBackend({ id: "x", adapter: "codex" });
+  const runs = [
+    buildInvocation(backend, "hi", "high"),
+    buildInvocation(backend, "hi", "high", true),
+    buildInvocation(backend, "hi", "high", true, {}),
+    buildInvocation(backend, "hi", "high", true, {}, { id: "abc" }),
+  ];
+  for (const { args } of runs) {
+    const newer = /^--(?:enable|disable|effort|service-tier|web-search|no-subagents)(?:=|$)/;
+    assert.deepEqual(
+      args.filter((arg) => newer.test(arg)),
+      [],
+    );
+    for (const setting of ["model_reasoning_effort=high", "service_tier=default"]) {
+      assert.equal(args[args.indexOf(setting) - 1], "-c", setting);
+    }
   }
-  assert.ok(configs.includes("web_search=disabled"));
-  // Turning features.multi_agent off leaves the tools that start subagents; this removes them.
-  assert.ok(configs.includes("agents.enabled=false"));
-  // Some models default to the Fast tier, which spends credits twice as fast.
-  assert.ok(configs.includes("service_tier=default"));
 });
 
 test("Codex gets each image as its own --image=path, so the flag can't take the prompt too", () => {
