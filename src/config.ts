@@ -96,6 +96,22 @@ function text(value: unknown, where: string): string {
   return value;
 }
 
+/** A setting that may be left empty, such as `command:` or an unset ${VAR}: trimmed, or "". */
+function optionalText(value: unknown): string {
+  return String(value ?? "").trim();
+}
+
+/** USD per million tokens: 0 when left out, but never guessed from an empty or mistyped value. */
+function parsePrice(value: unknown, where: string): number {
+  if (value === undefined) return 0;
+  // Text is read as a number because ${VAR} always expands to text.
+  const amount = typeof value === "string" && value.trim() ? Number(value) : value;
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) {
+    throw new ConfigError(`${where} must be a number of 0 or more`);
+  }
+  return amount;
+}
+
 function parseLimit(value: unknown, where: string): LimitRule {
   const raw = asRecord(value, where);
   if (!WINDOWS.includes(String(raw.window))) {
@@ -124,7 +140,7 @@ function parseLiveUsage(value: unknown, where: string): LiveUsageConfig | undefi
     throw new ConfigError(`${where}.source must be copilot, claude, codex or antigravity`);
   }
   // An empty folder, such as an unset ${VAR}, means the CLI's default sign-in.
-  const configDir = raw.configDir === undefined ? "" : String(raw.configDir).trim();
+  const configDir = optionalText(raw.configDir);
   return configDir ? { source, configDir } : { source };
 }
 
@@ -182,7 +198,7 @@ function parseBackend(
     throw new ConfigError(`${where}.adapter must be one of ${adapters.join(", ")}`);
   }
   const apiKeyEnv = raw.apiKeyEnv === undefined ? undefined : text(raw.apiKeyEnv, where);
-  const baseUrl = raw.baseUrl === undefined ? undefined : String(raw.baseUrl).replace(/\/+$/, "");
+  const baseUrl = raw.baseUrl == null ? undefined : String(raw.baseUrl).replace(/\/+$/, "");
   // A server on this computer, such as Ollama, has no key.
   const needsKey =
     (httpAdapters.has(adapter) || adapter === "gemini") && !isLocalBackend({ adapter, baseUrl });
@@ -205,7 +221,7 @@ function parseBackend(
   if (model.includes(EFFORT_SLOT) && !efforts.length) {
     throw new ConfigError(`${where}.model with ${EFFORT_SLOT} needs efforts`);
   }
-  const command = raw.command === undefined ? DEFAULT_COMMANDS[adapter] : String(raw.command);
+  const command = optionalText(raw.command) || DEFAULT_COMMANDS[adapter];
 
   return {
     id,
@@ -214,11 +230,14 @@ function parseBackend(
     adapter,
     model,
     efforts,
-    price: { input: Number(price.input ?? 0), output: Number(price.output ?? 0) },
+    price: {
+      input: parsePrice(price.input, `${where}.price.input`),
+      output: parsePrice(price.output, `${where}.price.output`),
+    },
     requiresEnv,
     env: Object.fromEntries(
       Object.entries(raw.env === undefined ? {} : asRecord(raw.env, `${where}.env`)).map(
-        ([key, envValue]) => [key, String(envValue)],
+        ([key, envValue]) => [key, String(envValue ?? "")],
       ),
     ),
     ...(command ? { command } : {}),
@@ -228,6 +247,17 @@ function parseBackend(
       ? {}
       : { extraBody: asRecord(raw.extraBody, `${where}.extraBody`) }),
   };
+}
+
+function parseYaml(source: string): unknown {
+  try {
+    // The alias cap stays as a guard against runaway expansion, raised so a large config fits.
+    return parse(source, { merge: true, maxAliasCount: 1000 });
+  } catch (error) {
+    // The first line ends with the line and column. The rest quotes the file, which may hold a key.
+    const [summary = ""] = (error instanceof Error ? error.message : String(error)).split("\n");
+    throw new ConfigError(summary.replace(/:$/, ""));
+  }
 }
 
 /**
@@ -241,8 +271,7 @@ export function parseConnections(
 ): ParsedConnections {
   const adapters = [...BUILTIN_ADAPTERS, ...(options.adapters ?? [])];
   const httpAdapters = new Set(["openai", ...(options.httpAdapters ?? [])]);
-  // The alias cap stays as a guard against runaway expansion, raised so a large config fits.
-  const root = asRecord(expand(parse(source, { merge: true, maxAliasCount: 1000 }), env), "config");
+  const root = asRecord(expand(parseYaml(source), env), "config");
   const accounts = parseAccounts(root.accounts);
   const extras = new Map<string, Raw>();
   const backends = asList(root.backends, "backends").map((entry, index) => {

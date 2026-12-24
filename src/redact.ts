@@ -26,12 +26,15 @@ const SIGN_IN_ENVS: readonly string[] = [
  */
 const SECRET_NAME = /_(TOKEN|SECRET|PASSWORD|PASSPHRASE|(?<!_CLIENT_)KEY)$/i;
 
+/** Whether a variable signs a CLI in, or its name says it is a secret. */
+export function isSecretName(name: string): boolean {
+  return SIGN_IN_ENVS.includes(name.toUpperCase()) || SECRET_NAME.test(name);
+}
+
 /** The values in a set of variables that sign a CLI in, or whose names say they are secrets. */
 export function secretsIn(variables: unknown): string[] {
   return Object.entries(variables ?? {}).flatMap(([name, value]) =>
-    typeof value === "string" && (SIGN_IN_ENVS.includes(name) || SECRET_NAME.test(name))
-      ? [value]
-      : [],
+    typeof value === "string" && isSecretName(name) ? [value] : [],
   );
 }
 

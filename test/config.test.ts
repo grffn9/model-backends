@@ -111,3 +111,97 @@ test("an account's live usage source is one the package can read", () => {
     /accounts\.a\.liveUsage\.source must be copilot, claude, codex or antigravity/,
   );
 });
+
+/** Parses one codex backend with extra fields, given as YAML flow entries. */
+const oneBackend = (fields: string, env: Record<string, string> = {}) =>
+  parseConnections(
+    `accounts: { a: {} }\nbackends: [{ id: x, account: a, adapter: codex, model: m, ${fields} }]`,
+    env,
+  ).backends[0];
+
+test("a price is a finite number of 0 or more, or left out", () => {
+  assert.deepEqual(oneBackend("label: X")?.price, { input: 0, output: 0 });
+  assert.deepEqual(oneBackend("price: { input: 0, output: 1.2 }")?.price, {
+    input: 0,
+    output: 1.2,
+  });
+  assert.deepEqual(oneBackend('price: { input: "${IN}" }', { IN: "0.3" })?.price, {
+    input: 0.3,
+    output: 0,
+  });
+  for (const value of ["abc", "-1", ".nan", ".inf", "", '"${UNSET}"', "true", "[1]"]) {
+    for (const field of ["input", "output"]) {
+      assert.throws(
+        () => oneBackend(`price: { ${field}: ${value} }`),
+        {
+          name: "ConfigError",
+          message: `Invalid config: backend x.price.${field} must be a number of 0 or more`,
+        },
+        `${field}: ${value}`,
+      );
+    }
+  }
+});
+
+test("an empty command means the adapter's default command", () => {
+  for (const value of ['"${UNSET}"', "", '" "']) {
+    assert.equal(oneBackend(`command: ${value}`)?.command, "codex", value);
+  }
+  assert.equal(oneBackend("command: my-codex")?.command, "my-codex");
+});
+
+test("an empty value isn't read as the text null", () => {
+  assert.deepEqual(oneBackend("env: { FOO: , BAR: 1 }")?.env, { FOO: "", BAR: "1" });
+  assert.equal(oneBackend("baseUrl: ")?.baseUrl, undefined);
+  const { accounts } = parseConnections(
+    "accounts: { a: { liveUsage: { source: codex, configDir: } } }\nbackends: [{ id: x, account: a, adapter: codex }]",
+    {},
+  );
+  assert.deepEqual(accounts.get("a")?.liveUsage, { source: "codex" });
+});
+
+test("a YAML mistake is a ConfigError with its line and column, without quoting the file", () => {
+  assert.throws(
+    () => parseConnections("accounts: {}\nkey: private-text: x\n", {}),
+    (error: unknown) => {
+      assert.ok(error instanceof ConfigError);
+      assert.match(error.message, /at line 2, column 6$/);
+      assert.doesNotMatch(error.message, /private-text/);
+      return true;
+    },
+  );
+  assert.throws(() => parseConnections("accounts: *missing", {}), {
+    name: "ConfigError",
+    message: /Unresolved alias.*missing/,
+  });
+});
+
+test("values of the wrong shape or outside their choices are refused", () => {
+  const account = (fields: string) => () =>
+    parseConnections(
+      `accounts: { a: { ${fields} } }\nbackends: [{ id: x, account: a, adapter: codex }]`,
+      {},
+    );
+  const cases: [() => unknown, RegExp][] = [
+    [() => parseConnections("[]", {}), /config must be a mapping/],
+    [() => parseConnections("accounts: {}\nbackends: {}", {}), /backends must be a list/],
+    [account("label: ''"), /accounts\.a\.label must be a non-empty string/],
+    [account("kind: trial"), /accounts\.a\.kind must be subscription, api or free/],
+    [account("limitScope: team"), /accounts\.a\.limitScope must be account or model/],
+    [
+      account("limits: [{ window: year, usd: 1 }]"),
+      /accounts\.a\.limits\[0\]\.window must be one of/,
+    ],
+    [
+      account("limits: [{ window: day, usd: 0 }]"),
+      /accounts\.a\.limits\[0\]\.usd must be a positive number/,
+    ],
+    [() => oneBackend("efforts: [huge]"), /backend x\.efforts has unknown level huge/],
+    [() => oneBackend("extraBody: { a: 1 }"), /backend x\.extraBody only works with HTTP adapters/],
+    [
+      () => loadConnections(path.join(import.meta.dirname, "no-such-file.yaml"), {}),
+      /cannot read .*no-such-file\.yaml/,
+    ],
+  ];
+  for (const [run, message] of cases) assert.throws(run, { name: "ConfigError", message });
+});
