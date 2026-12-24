@@ -85,7 +85,7 @@ On macOS, `LiveUsage` reads Claude Code's sign-in from the login keychain with A
 
 ## Attachments
 
-The Claude, Gemini and OpenAI-compatible adapters send attachments with the prompt. Of the CLIs, only Codex takes any: PNG, JPEG, GIF and WebP images, each written to the sandbox folder for `codex exec --image` and deleted when the run ends. A CLI given anything else fails as `unavailable` before it starts, so `runWithFallback` moves on to the next backend.
+The Claude, Gemini and OpenAI-compatible adapters send attachments with the prompt. The OpenAI-compatible one takes images, whose types depend on the host, and `text/*` files, which it sends as text. Given anything else, such as a PDF, it fails as `unavailable` before it makes a request. Of the CLIs, only Codex takes any: PNG, JPEG, GIF and WebP images, each written to the sandbox folder for `codex exec --image` and deleted when the run ends. A CLI given anything else fails as `unavailable` before it starts. Either way, `runWithFallback` moves on to the next backend.
 
 ## Reply schemas
 

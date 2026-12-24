@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { ConnectError } from "./catalog.ts";
+import { ConnectError, isOutage } from "./catalog.ts";
 import type { FetchFn } from "./catalog.ts";
 
 /**
@@ -102,6 +102,12 @@ export async function exchangeOpenRouterCode(
   }
   if (!response.ok) {
     await response.body?.cancel();
+    if (isOutage(response.status)) {
+      throw new ConnectError(
+        "unreachable",
+        `OpenRouter couldn't finish the sign-in (HTTP ${response.status}): connect again`,
+      );
+    }
     throw new ConnectError(
       "refused",
       `OpenRouter refused the sign-in (HTTP ${response.status}): connect again`,

@@ -6,6 +6,7 @@
 import { childEnv } from "./adapters/cli.ts";
 import { claudeCredential } from "./claude-auth.ts";
 import { EFFORT_SLOT } from "./effort.ts";
+import { isLocalBackend } from "./local-servers.ts";
 import { runCli } from "./run-cli.ts";
 import type { RunCli } from "./run-cli.ts";
 import { EFFORTS } from "./types.ts";
@@ -176,10 +177,11 @@ async function getJson(
   headers: Record<string, string>,
   signal: AbortSignal,
   provider: string,
+  redirect: RequestInit["redirect"] = "follow",
 ): Promise<unknown> {
   let response: Response;
   try {
-    response = await fetchFn(url, { headers, signal });
+    response = await fetchFn(url, { headers, signal, redirect });
   } catch {
     throw new ModelListError(`Could not reach ${provider}`);
   }
@@ -192,10 +194,15 @@ async function getJson(
   });
 }
 
-function apiKeyOf(backend: Backend, env: Env): string {
+function findApiKey(backend: Backend, env: Env): string | undefined {
   const key = backend.apiKey ?? (backend.apiKeyEnv ? env[backend.apiKeyEnv] : undefined);
-  if (!key?.trim()) throw new ModelListError(`${backend.apiKeyEnv ?? "An API key"} is not set`);
-  return key.trim();
+  return key?.trim() || undefined;
+}
+
+function apiKeyOf(backend: Backend, env: Env): string {
+  const key = findApiKey(backend, env);
+  if (!key) throw new ModelListError(`${backend.apiKeyEnv ?? "An API key"} is not set`);
+  return key;
 }
 
 /**
@@ -228,10 +235,15 @@ export function modelLister(adapter: string, deps: ListerDeps = {}): ModelLister
     case "openai":
       return async (backend, signal) => {
         if (!backend.baseUrl) throw new ModelListError("No baseUrl to list models from");
-        const headers = { authorization: `Bearer ${apiKeyOf(backend, env)}` };
+        const local = isLocalBackend(backend);
+        // As in openaiAdapter: only a server on this computer whose config names no key needs none.
+        const key = local && !backend.apiKeyEnv ? findApiKey(backend, env) : apiKeyOf(backend, env);
+        const headers: Record<string, string> = key ? { authorization: `Bearer ${key}` } : {};
         const url = `${backend.baseUrl.replace(/\/+$/, "")}/models`;
         const host = new URL(url).host;
-        return parseOpenAiModels(await getJson(fetchFn, url, headers, signal, host));
+        // A request to a local server stays on this computer, so a redirect is a failure.
+        const redirect = local ? "error" : "follow";
+        return parseOpenAiModels(await getJson(fetchFn, url, headers, signal, host, redirect));
       };
     case "gemini":
       return async (backend, signal) => {

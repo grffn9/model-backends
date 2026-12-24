@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import {
   listsModel,
@@ -195,6 +197,82 @@ test("a refused list is an error that names the status but not the key", async (
     ),
     (error: Error) => /HTTP 401/.test(error.message) && !error.message.includes("sk-secret"),
   );
+});
+
+test("a local server without a key lists its models, with no authorization header", async () => {
+  const sent: { url: string; init: RequestInit }[] = [];
+  const fetchFn = (async (url: string, init: RequestInit) => {
+    sent.push({ url, init });
+    return Response.json({ data: [{ id: "llama3.2" }] });
+  }) as typeof fetch;
+  const lister = modelLister("openai", { fetch: fetchFn, env: {} }) as ModelLister;
+  const models = await lister(
+    makeBackend({ id: "local", baseUrl: "http://localhost:11434/v1", apiKeyEnv: undefined }),
+    signal,
+  );
+
+  assert.deepEqual(
+    models.map(({ id }) => id),
+    ["llama3.2"],
+  );
+  assert.equal(sent[0]?.url, "http://localhost:11434/v1/models");
+  assert.equal(new Headers(sent[0]?.init.headers).has("authorization"), false);
+});
+
+test("a local server that names a key and a remote host both need one to list models", async () => {
+  let calls = 0;
+  const fetchFn = (async () => {
+    calls += 1;
+    return Response.json({ data: [] });
+  }) as unknown as typeof fetch;
+  const lister = modelLister("openai", { fetch: fetchFn, env: {} }) as ModelLister;
+
+  await assert.rejects(
+    lister(
+      makeBackend({ id: "local", baseUrl: "http://localhost:1234/v1", apiKeyEnv: "LOCAL_KEY" }),
+      signal,
+    ),
+    { name: "ModelListError", message: "LOCAL_KEY is not set" },
+  );
+  await assert.rejects(
+    lister(
+      makeBackend({ id: "remote", baseUrl: "https://api.example.com/v1", apiKeyEnv: undefined }),
+      signal,
+    ),
+    { name: "ModelListError", message: "An API key is not set" },
+  );
+  assert.equal(calls, 0);
+});
+
+test("a local list request doesn't follow a redirect", async (t) => {
+  const paths: string[] = [];
+  const server = createServer((request, response) => {
+    paths.push(request.url ?? "");
+    if (request.url === "/v1/models") {
+      response.writeHead(302, { location: "/elsewhere" }).end();
+    } else {
+      response.end(JSON.stringify({ data: [{ id: "m" }] }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const { port } = server.address() as AddressInfo;
+
+  await assert.rejects(
+    (modelLister("openai", { env: {} }) as ModelLister)(
+      makeBackend({
+        id: "local",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKeyEnv: undefined,
+      }),
+      signal,
+    ),
+    ModelListError,
+  );
+  assert.deepEqual(paths, ["/v1/models"]);
 });
 
 test("CLIs with no list command have no lister", () => {

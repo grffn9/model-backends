@@ -75,6 +75,27 @@ const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "g")
  */
 const RATE_LIMIT =
   /usage limit|rate limit|limit reached|(?:hit|reached) your [\w' -]{0,30}?\blimit\b|quota (?:exceeded|exhausted|reached)|resource_exhausted|exceeded your [\w -]{0,30}(?:quota|limit)|too many requests|out of (?:credits|premium requests)|spend cap/i;
+/** What a limit message says, each as the whole of its first sentence. */
+const LIMIT_SENTENCES = [
+  // "You've hit your Opus limit", "You have exceeded your monthly quota", "You hit your spend cap set…"
+  String.raw`you(?:['’]ve| have)? (?:hit|reached|exceeded) your [\w.' -]{0,30}?\b(?:limit|quota|spend cap)(?: (?:for|until|set)\b[^\n]*)?`,
+  String.raw`(?:you(?:['’]re| are)|your [\w -]{1,20} is) out of (?:credits|premium requests)`,
+  // "Usage limit reached", "Individual quota reached", or a model's name: "Fable limit reached"
+  String.raw`(?:(?:(?:claude|ai|individual|usage|rate|session|daily|weekly|monthly|spend) )*|[\w.-]+ )(?:limit|quota) (?:reached|exceeded|exhausted)(?: (?:for|until)\b[^\n]*)?`,
+  "too many requests",
+  "resource_exhausted",
+];
+/**
+ * A CLI's own limit message, printed as the answer of a run that succeeded. The text has to open
+ * with one, and the sentence has to end there, since an answer can mention a limit too: "Added
+ * rate limit handling", "Rate limit exceeded errors are now retried".
+ */
+const LIMIT_NOTICE = new RegExp(
+  String.raw`^\s*(?:(?:api )?error:?\s+)?(?:\d{3}\s+)?(?:${LIMIT_SENTENCES.join("|")})` +
+    // A detail in brackets, then the end, punctuation, or what to do next.
+    String.raw`(?:\s*\([^)]*\))?\s*(?:$|[\n|:;·∙•–—]|[.!?](?:\s|$)|-\s|,?\s*(?:please|try|retry|resets?|wait)\b)`,
+  "i",
+);
 /** Copilot's "monthly quota" and Claude Code's "monthly spend limit". */
 const MONTHLY_LIMIT = /monthly (?:spend )?(?:quota|limit)/i;
 /** A Go-style duration, as in Antigravity's "Resets in 4h48m33s". */
@@ -529,6 +550,11 @@ function tryAgainAtMs(output: string, now: number): number | undefined {
   return valid && reset.getTime() > now ? reset.getTime() - now : undefined;
 }
 
+/** Whether a successful run's text is a limit message, which classifyFailure then calls one too. */
+function isLimitNotice(text: string): boolean {
+  return LIMIT_NOTICE.test(text) && RATE_LIMIT.test(text);
+}
+
 export function classifyFailure(
   output: string,
   command: string,
@@ -713,7 +739,7 @@ export function createCliAdapter(
           if (text) yield { type: "text", text };
           return;
         }
-        if (text.length <= HOLD_BACK_CHARS && RATE_LIMIT.test(text)) {
+        if (text.length <= HOLD_BACK_CHARS && isLimitNotice(text)) {
           throw failed(text, code);
         }
         if (empty) throw new BackendError("unavailable", `${command} returned no output`);
@@ -722,7 +748,7 @@ export function createCliAdapter(
       }
       if (code !== 0) throw failed(`${stderr}\n${held}`, code);
       if (!released) {
-        if (RATE_LIMIT.test(held)) throw failed(held, code);
+        if (isLimitNotice(held)) throw failed(held, code);
         if (!held.trim()) throw new BackendError("unavailable", `${command} returned no output`);
         yield { type: "text", text: held };
       }
