@@ -47,14 +47,20 @@ function addCounts(counts: Counts | null, delta: Anthropic.Beta.BetaMessageDelta
   };
 }
 
+/**
+ * The counts so far. input_tokens leaves out the cache reads and writes, so they are added to it.
+ * A cache count Claude left out stays unset: unknown, not none.
+ * https://platform.claude.com/docs/en/build-with-claude/prompt-caching#tracking-cache-performance
+ */
 function usageEvent(counts: Counts): OutputEvent {
+  const cached = counts.cache_read_input_tokens;
+  const written = counts.cache_creation_input_tokens;
   return {
     type: "usage",
-    inputTokens:
-      counts.input_tokens +
-      (counts.cache_read_input_tokens ?? 0) +
-      (counts.cache_creation_input_tokens ?? 0),
+    inputTokens: counts.input_tokens + (cached ?? 0) + (written ?? 0),
     outputTokens: counts.output_tokens,
+    ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
+    ...(typeof written === "number" ? { cacheWriteTokens: written } : {}),
   };
 }
 
