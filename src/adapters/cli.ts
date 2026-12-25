@@ -210,6 +210,9 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * comes in parts. Copilot writes its usage to `usageFile`.
  * `env` is added to the CLI's environment.
  *
+ * Chats of Claude Code, Codex and Copilot read no instructions files from the folders above the
+ * sandbox. Antigravity has no setting for that: it looks as far up as the nearest repository root.
+ *
  * `unattended` is for an agent run no one reads, such as an automated build. Claude Code then
  * uses its default output style rather than one the user wrote for chat, loads MCP servers only
  * from `mcpConfig` (the folder's own .mcp.json, or none), and moves the per-folder parts of its
@@ -301,6 +304,11 @@ export function buildInvocation(
                 "",
                 "--strict-mcp-config",
                 "--disable-slash-commands",
+                // Otherwise CLAUDE.md, AGENTS.md and rules load from every folder above the
+                // sandbox, and other users can write to a shared temp folder. "user" keeps the
+                // person's own settings and CLAUDE.md. A sign-in works the same either way.
+                "--setting-sources",
+                "user",
               ]),
           ...(format ? ["--json-schema", JSON.stringify(format.schema)] : []),
           ...(lean ? ["--exclude-dynamic-system-prompt-sections"] : []),
@@ -338,6 +346,10 @@ export function buildInvocation(
             ? ["--dangerously-bypass-approvals-and-sandbox"]
             : [
                 ...CODEX_TOOLS_OFF.flatMap((setting) => ["-c", setting]),
+                // Otherwise a .git in the shared temp folder makes it the project, and Codex
+                // reads the AGENTS.md there.
+                "-c",
+                "project_root_markers=[]",
                 "--sandbox",
                 "read-only",
                 "--ignore-user-config",

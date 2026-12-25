@@ -305,6 +305,7 @@ test("Codex runs one tool-free turn that reads the prompt from stdin", () => {
     "web_search=disabled",
     // Turning features.multi_agent off leaves the tools that start subagents; this removes them.
     "agents.enabled=false",
+    "project_root_markers=[]",
     // Some models default to the Fast tier, which spends credits twice as fast.
     "service_tier=default",
   ]);
