@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -44,6 +45,39 @@ async function runChat(): Promise<{ cwd: string; usage: string }> {
   const backend = makeBackend({ id: "c", adapter: "copilot" });
   for await (const event of createCliAdapter(spawnFn)(backend, input)) void event;
   return seen;
+}
+
+/** Runs a stand-in for Antigravity, and gives the folder it ran in. */
+async function runAgy(folder?: string): Promise<string> {
+  let cwd = "";
+  const spawnFn = ((_command, _args, options) => {
+    cwd = String(options.cwd);
+    const result = { event: "result", result: { status: "SUCCESS", response: "hi" } };
+    const script = `console.log(${JSON.stringify(JSON.stringify(result))})`;
+    return spawn(process.execPath, ["-e", script], options);
+  }) as SpawnFn;
+  const input: GenerateInput = {
+    messages: [{ role: "user", content: "hello" }],
+    attachments: [],
+    signal: new AbortController().signal,
+    folder,
+  };
+  const backend = makeBackend({ id: "a", adapter: "agy" });
+  for await (const event of createCliAdapter(spawnFn)(backend, input)) void event;
+  return cwd;
+}
+
+/** The repository git finds a folder in, whatever this process was started from. */
+function repositoryOf(folder: string): string {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")),
+  );
+  const found = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd: folder,
+    env,
+    encoding: "utf8",
+  });
+  return realpathSync.native(found.trim());
 }
 
 /** Puts something at every name the folders could have, with or without the user's id. */
@@ -227,4 +261,48 @@ test("a chat takes no instructions from the folders above its own; an agent keep
 
   assert.ok(args("copilot", false).includes("--no-custom-instructions"));
   assert.ok(!args("copilot", true).includes("--no-custom-instructions"));
+});
+
+test("an Antigravity chat runs in a repository of its own, so no rules above it are read", async (t) => {
+  const temp = ownTempFolder(t);
+  execFileSync("git", ["init", "--quiet", temp]);
+  const cwd = await runAgy();
+  assertPrivate(cwd);
+  // agy looks for rules as far up as the repository root, and passes over an empty .git.
+  assert.equal(repositoryOf(cwd), realpathSync.native(cwd));
+  assert.deepEqual(readdirSync(cwd), [".git"]);
+  assert.equal(await runAgy(), cwd);
+
+  // Temp cleaners delete old files one by one.
+  rmSync(path.join(cwd, ".git", "HEAD"));
+  rmSync(path.join(cwd, ".git", "refs"), { recursive: true });
+  assert.equal(await runAgy(), cwd);
+  assert.equal(repositoryOf(cwd), realpathSync.native(cwd));
+  assert.deepEqual(readdirSync(path.join(cwd, ".git")).sort(), ["HEAD", "objects", "refs"]);
+
+  // The other CLIs treat a repository differently, so their folder isn't one.
+  const other = await runChat();
+  assert.notEqual(other.cwd, cwd);
+  assert.deepEqual(readdirSync(other.cwd), []);
+});
+
+test("an Antigravity chat avoids a planted folder", async (t) => {
+  const temp = ownTempFolder(t);
+  const planted = path.join(temp, `model-backends-agy-sandbox${suffix}`);
+  const target = path.join(temp, "elsewhere");
+  mkdirSync(target, { mode: 0o700 });
+  symlinkSync(target, planted, "junction");
+  const cwd = await runAgy();
+  assert.notEqual(realpathSync(cwd), realpathSync(target));
+  assertPrivate(cwd);
+  assert.equal(repositoryOf(cwd), realpathSync.native(cwd));
+  assert.deepEqual(readdirSync(target), []);
+  assert.equal(await runAgy(), cwd);
+});
+
+test("an Antigravity agent runs in its project's folder, which is left as it is", async (t) => {
+  const project = ownTempFolder(t);
+  writeFileSync(path.join(project, "AGENTS.md"), "Use tabs");
+  assert.equal(await runAgy(project), project);
+  assert.deepEqual(readdirSync(project), ["AGENTS.md"]);
 });
