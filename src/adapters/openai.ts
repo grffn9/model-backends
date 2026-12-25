@@ -70,6 +70,24 @@ function buildMessages(
   return system ? [{ role: "system", content: system }, ...turns] : turns;
 }
 
+/** Whether a URL is OpenAI's own API, or one of its regional hosts such as eu.api.openai.com. */
+function isOpenAi(baseUrl: string | undefined): boolean {
+  if (!baseUrl || !URL.canParse(baseUrl)) return false;
+  return /^(?:[a-z0-9-]+\.)?api\.openai\.com$/.test(new URL(baseUrl).hostname);
+}
+
+/**
+ * The output limit in the field the host takes. OpenAI deprecated max_tokens and its reasoning
+ * models refuse it, while other hosts and local servers may know only that one.
+ */
+function outputLimit(baseUrl: string | undefined, limit: number | undefined) {
+  if (!limit) return {};
+  // The undefined drops a max_tokens from extraBody, which would be refused beside the limit.
+  return isOpenAi(baseUrl)
+    ? { max_completion_tokens: limit, max_tokens: undefined }
+    : { max_tokens: limit };
+}
+
 /** Works with any OpenAI-compatible host: DeepSeek, OpenRouter, Groq, Together and others, or a local server. */
 export const openaiAdapter: Adapter = async function* (backend, input) {
   const apiKey = backend.apiKey ?? (backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined);
@@ -106,7 +124,7 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
               },
             }
           : {}),
-        ...(input.maxOutputTokens ? { max_tokens: input.maxOutputTokens } : {}),
+        ...outputLimit(backend.baseUrl, input.maxOutputTokens),
       }),
       signal: input.signal,
     });
