@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { createCliAdapter } from "../src/adapters/cli.ts";
+import { buildInvocation, createCliAdapter } from "../src/adapters/cli.ts";
 import type { SpawnFn } from "../src/adapters/cli.ts";
 import { BackendError } from "../src/types.ts";
 import type { GenerateInput } from "../src/types.ts";
@@ -210,4 +210,21 @@ test("runs at the same time, in one process and several, all work", async (t) =>
   const expected = realpathSync(path.join(temp, SANDBOX));
   for (const folder of folders) assert.equal(realpathSync(folder), expected);
   assert.deepEqual(readdirSync(temp).sort(), [SANDBOX, USAGE]);
+});
+
+test("a chat takes no instructions from the folders above its own; an agent keeps its project's", () => {
+  const args = (adapter: "claude-cli" | "codex" | "copilot", agent: boolean) =>
+    buildInvocation(makeBackend({ id: "c", adapter }), "hi", undefined, agent).args;
+
+  // Only the user's own settings, which can hold their sign-in, and their own CLAUDE.md.
+  const claude = args("claude-cli", false);
+  assert.equal(claude[claude.indexOf("--setting-sources") + 1], "user");
+  assert.ok(!args("claude-cli", true).includes("--setting-sources"));
+
+  const codex = args("codex", false);
+  assert.equal(codex[codex.indexOf("project_root_markers=[]") - 1], "-c");
+  assert.ok(!args("codex", true).some((arg) => arg.startsWith("project_root_markers")));
+
+  assert.ok(args("copilot", false).includes("--no-custom-instructions"));
+  assert.ok(!args("copilot", true).includes("--no-custom-instructions"));
 });
