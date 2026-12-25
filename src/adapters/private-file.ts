@@ -1,6 +1,15 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  rmdirSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { BackendError } from "../types.ts";
 
 /** Folders in use, so an app that exits mid-run still leaves none behind. */
 const inUse = new Set<string>();
@@ -45,4 +54,85 @@ export function writePrivateJson(name: string, content: unknown): PrivateFile {
     throw error;
   }
   return { file, remove };
+}
+
+/**
+ * Whether a folder is really there, rather than a link, and only this user can open it. Windows
+ * gives Node no owner or mode to check, but there each user has a temp folder of their own.
+ */
+function isPrivate(folder: string): boolean {
+  try {
+    const stat = lstatSync(folder);
+    if (!stat.isDirectory()) return false;
+    const uid = process.getuid?.();
+    return uid === undefined || (stat.uid === uid && (stat.mode & 0o777) === 0o700);
+  } catch {
+    return false;
+  }
+}
+
+/** The usual path of this user's own `name` folder. */
+function usualFolder(name: string): string {
+  const uid = process.getuid?.();
+  return path.join(os.tmpdir(), `model-backends-${name}${uid === undefined ? "" : `-${uid}`}`);
+}
+
+/** The folders privateFolder made earlier because the usual path was taken, in a fixed order. */
+function spareFolders(usual: string): string[] {
+  const temp = path.dirname(usual);
+  const prefix = `${path.basename(usual)}-`;
+  let names: string[];
+  try {
+    names = readdirSync(temp);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => name.startsWith(prefix) && /^[A-Za-z0-9]{6}$/.test(name.slice(prefix.length)))
+    .sort()
+    .map((name) => path.join(temp, name))
+    .filter(isPrivate);
+}
+
+/** Every folder privateFolder has made for `name` that is still private. Makes none. */
+export function privateFolders(name: string): string[] {
+  const usual = usualFolder(name);
+  return [...(isPrivate(usual) ? [usual] : []), ...spareFolders(usual)];
+}
+
+/**
+ * A folder for `name` that only this user can open, shared by all their runs. The temp folder is
+ * shared on Linux, so someone else may have put a folder or link at the usual path first. That is
+ * left alone, and a folder with a random name is used instead: the same one each time, since CLIs
+ * keep state for every path they run in. Once a folder is found private no one else can swap it,
+ * because a shared temp folder lets only an entry's owner move or delete it.
+ */
+export function privateFolder(name: string): string {
+  const usual = usualFolder(name);
+  if (isPrivate(usual)) return usual;
+  try {
+    // Looks at the link itself, since making a folder could follow it.
+    if (!lstatSync(usual, { throwIfNoEntry: false })) {
+      mkdirSync(usual, { recursive: true, mode: 0o700 });
+    }
+  } catch {
+    // Something took the path first, or no folder can be made, which mkdtemp then reports.
+  }
+  if (isPrivate(usual)) return usual;
+  const [spare] = spareFolders(usual);
+  if (spare) return spare;
+  let made: string;
+  try {
+    made = mkdtempSync(`${usual}-`);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    throw new BackendError(
+      "unavailable",
+      `Could not make a private folder in ${os.tmpdir()}${code ? ` (${code})` : ""}`,
+    );
+  }
+  if (isPrivate(made)) return made;
+  // Such as a drive without file modes. Just made and empty, so it is safe to remove.
+  rmdirSync(made);
+  throw new BackendError("unavailable", `Folders in ${os.tmpdir()} can't be kept private`);
 }

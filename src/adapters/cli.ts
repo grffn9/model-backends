@@ -1,14 +1,6 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn as crossSpawn } from "cross-spawn";
@@ -18,7 +10,7 @@ import { keysInUse, redactKeys, secretsIn } from "../redact.ts";
 import { withoutSecrets } from "../secret-env.ts";
 import { prepareMcp } from "./cli-mcp.ts";
 import type { McpInvocation, PreparedMcp } from "./cli-mcp.ts";
-import { writePrivateJson } from "./private-file.ts";
+import { privateFolder, privateFolders, writePrivateJson } from "./private-file.ts";
 import { TREE_OPTIONS, processTree } from "./process-tree.ts";
 import type { PrivateFile } from "./private-file.ts";
 import { AgentStream, parseCopilotUsage, usageSince } from "./agent-stream.ts";
@@ -431,11 +423,9 @@ function commandLineLength(command: string, args: string[]): number {
   return length;
 }
 
-/** An empty folder, so CLIs pick up no repo files or project instructions. */
+/** An empty folder of this user's own, so CLIs pick up no repo files or project instructions. */
 function sandboxDir(): string {
-  const folder = path.join(os.tmpdir(), "model-backends-sandbox");
-  mkdirSync(folder, { recursive: true });
-  return folder;
+  return privateFolder("sandbox");
 }
 
 /** A new file for one of a prompt's images, in the sandbox folder. */
@@ -455,34 +445,33 @@ const IMAGE_GRACE_MS = 60 * 60_000;
 /**
  * Deletes image files left by a process that was killed before it could. Another process's run
  * may still be using a newer file, so only one older than any run can last goes. A file that
- * can't be deleted, such as another user's in a shared temp folder, is left.
+ * can't be deleted is left.
  */
 function removeLeftoverImages(longestRunMs: number): void {
-  const folder = sandboxDir();
   const cutoff = Date.now() - longestRunMs - IMAGE_GRACE_MS;
-  let names: string[];
-  try {
-    names = readdirSync(folder);
-  } catch {
-    return;
-  }
-  for (const name of names) {
-    const file = path.join(folder, name);
-    if (!IMAGE_FILE.test(name) || imagesInUse.has(file)) continue;
+  for (const folder of privateFolders("sandbox")) {
+    let names: string[];
     try {
-      const stat = lstatSync(file);
-      if (stat.isFile() && stat.mtimeMs < cutoff) rmSync(file, { force: true });
+      names = readdirSync(folder);
     } catch {
-      // Already gone, or not this user's to delete.
+      continue;
+    }
+    for (const name of names) {
+      const file = path.join(folder, name);
+      if (!IMAGE_FILE.test(name) || imagesInUse.has(file)) continue;
+      try {
+        const stat = lstatSync(file);
+        if (stat.isFile() && stat.mtimeMs < cutoff) rmSync(file, { force: true });
+      } catch {
+        // Already gone, or can't be deleted.
+      }
     }
   }
 }
 
 /** A new file for Copilot to write one run's usage to, outside the folder it works in. */
 function usageFilePath(): string {
-  const folder = path.join(os.tmpdir(), "model-backends-usage");
-  mkdirSync(folder, { recursive: true });
-  return path.join(folder, `${randomUUID()}.json`);
+  return path.join(privateFolder("usage"), `${randomUUID()}.json`);
 }
 
 /**
