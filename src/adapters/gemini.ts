@@ -33,7 +33,7 @@ interface StreamChunk {
 }
 
 /**
- * The finish reasons that mean Gemini blocked its answer. The others are normal ends or failures.
+ * The finish reasons that mean Gemini blocked its answer.
  * https://ai.google.dev/api/generate-content#FinishReason
  */
 const BLOCKED: readonly (string | undefined)[] = [
@@ -48,6 +48,18 @@ const BLOCKED: readonly (string | undefined)[] = [
   "IMAGE_RECITATION",
   "ESCALATION",
   "PUP_LIMITED_DISABLED",
+];
+
+/** The ones that mean the answer failed. Any reason in neither list ends an answer. */
+const FAILED: readonly (string | undefined)[] = [
+  "OTHER",
+  "MALFORMED_FUNCTION_CALL",
+  "IMAGE_OTHER",
+  "NO_IMAGE",
+  "UNEXPECTED_TOOL_CALL",
+  "TOO_MANY_TOOL_CALLS",
+  "MISSING_THOUGHT_SIGNATURE",
+  "MALFORMED_RESPONSE",
 ];
 
 function buildContents({ messages, attachments }: GenerateInput): unknown[] {
@@ -116,17 +128,19 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
       const candidate = chunk.candidates?.[0];
       const finishReason = candidate?.finishReason;
       const blocked = BLOCKED.includes(finishReason);
-      // A block bills the prompt and the chunks before it, but not its own output. In the first
-      // chunk, only a safety stop bills the prompt.
+      const failed = FAILED.includes(finishReason);
+      const stopped = blocked || failed;
+      // A block or failure bills the prompt and the chunks before it, but not its own output. In the
+      // first chunk, only a safety stop bills the prompt.
       // https://ai.google.dev/gemini-api/docs/billing
-      const unbilled = blocked && first && finishReason !== "SAFETY";
+      const unbilled = stopped && first && finishReason !== "SAFETY";
       first = false;
       if (chunk.usageMetadata && !unbilled) {
         const {
           promptTokenCount = usage.promptTokenCount,
           cachedContentTokenCount = usage.cachedContentTokenCount,
         } = chunk.usageMetadata;
-        usage = blocked
+        usage = stopped
           ? { ...usage, promptTokenCount, cachedContentTokenCount }
           : { ...usage, ...chunk.usageMetadata };
         const cached = usage.cachedContentTokenCount;
@@ -147,6 +161,7 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
         }
       }
       if (blocked) throw new BackendError("refused", `Blocked by Gemini: ${finishReason}`);
+      if (failed) throw new BackendError("unavailable", `Gemini stopped early: ${finishReason}`);
     }
   } catch (error) {
     throw redactError(errorFromFetch(error, input.signal), keys);

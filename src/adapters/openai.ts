@@ -38,6 +38,15 @@ function usageEvent(usage: ChunkUsage): OutputEvent {
   };
 }
 
+/**
+ * The finish reasons that mean the host failed partway: DeepSeek's first two, and the one OpenRouter
+ * and Mistral use. Any other ends an answer, since hosts add names of their own.
+ * https://api-docs.deepseek.com/api/create-chat-completion
+ * https://openrouter.ai/docs/api/reference/overview
+ * https://docs.mistral.ai/api/endpoint/chat
+ */
+const FAILED: readonly string[] = ["insufficient_system_resource", "aborted", "error"];
+
 type ContentPart =
   { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
 
@@ -137,6 +146,7 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
     }
 
     let refused = false;
+    let failure: string | undefined;
     for await (const payload of readSse(response.body)) {
       if (payload === "[DONE]") break;
       let chunk: StreamChunk;
@@ -148,14 +158,19 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       if (chunk.error) throw errorFromEvent(chunk.error, keys);
       const choice = chunk.choices?.[0];
       const { content: text, refusal } = choice?.delta ?? {};
-      // Usage comes in a later chunk, so the refusal waits for the end of the stream.
-      if (refusal || choice?.finish_reason === "content_filter") refused = true;
+      const finishReason = choice?.finish_reason;
+      // Usage comes in a later chunk, so a refusal or failure waits for the end of the stream.
+      if (refusal || finishReason === "content_filter") refused = true;
+      if (finishReason && FAILED.includes(finishReason)) failure = finishReason;
       if (text) yield { type: "text", text };
       if (chunk.usage) yield usageEvent(chunk.usage);
     }
     // A content filter stopped the reply, or OpenAI refused one with a schema, which it sends apart
     // from the reply.
     if (refused) throw new BackendError("refused", `${backend.label} declined this request`);
+    if (failure) {
+      throw new BackendError("unavailable", `${backend.label} stopped early: ${failure}`);
+    }
   } catch (error) {
     throw redactError(errorFromFetch(error, input.signal), keys);
   }
