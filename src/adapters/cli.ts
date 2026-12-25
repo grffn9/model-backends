@@ -37,10 +37,11 @@ import type {
 } from "../types.ts";
 
 /**
- * The longest prompt passed as an argument. Windows caps a whole command line at 32,767
- * characters and Linux one argument at 128 KiB, so this fits both with room for the flags.
+ * The longest command line, as Windows would escape it, that carries its prompt as an argument.
+ * Windows' own limit is 32,767 UTF-16 units. One of those is at most 3 bytes of UTF-8, so this
+ * also keeps every argument under the 128 KiB Linux allows one.
  */
-const ARG_PROMPT_LIMIT = 30_000;
+const COMMAND_LINE_LIMIT = 32_000;
 const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 /** Working in a folder can mean implementing a feature end to end, so it gets far longer. */
 const AGENT_TIMEOUT_MS = 2 * 60 * 60_000;
@@ -375,22 +376,25 @@ export function buildInvocation(
       };
     case "agy": {
       // agy reports its usage only in stream-json, which also carries a chat's text in parts as it
-      // comes, so every run asks for it. The prompt goes as an argument, or when it is too long for
-      // one, such as a long conversation, on stdin as a stream-json message.
-      const onStdin = prompt.length > ARG_PROMPT_LIMIT;
+      // comes, so every run asks for it. The prompt goes as an argument, or when it can't be one,
+      // such as a long conversation or text with a zero byte, on stdin as a stream-json message.
+      const flags = [
+        "--model",
+        model,
+        ...effortArgs("--effort"),
+        "--output-format",
+        "stream-json",
+        ...(agent
+          ? ["--dangerously-skip-permissions"]
+          : ["--disable-slash-commands", "--settings", AGY_DENY_ALL_TOOLS]),
+        ...(resume ? ["--conversation", resume] : []),
+      ];
+      const withPrompt = [...flags, "-p", prompt];
+      const onStdin =
+        prompt.includes("\0") ||
+        commandLineLength(backend.command ?? backend.adapter, withPrompt) > COMMAND_LINE_LIMIT;
       return {
-        args: [
-          "--model",
-          model,
-          ...effortArgs("--effort"),
-          "--output-format",
-          "stream-json",
-          ...(agent
-            ? ["--dangerously-skip-permissions"]
-            : ["--disable-slash-commands", "--settings", AGY_DENY_ALL_TOOLS]),
-          ...(resume ? ["--conversation", resume] : []),
-          ...(onStdin ? ["--input-format", "stream-json", "-p", ""] : ["-p", prompt]),
-        ],
+        args: onStdin ? [...flags, "--input-format", "stream-json", "-p", ""] : withPrompt,
         ...(onStdin
           ? { stdin: `${JSON.stringify({ event: "user", message: { content: prompt } })}\n` }
           : {}),
@@ -401,6 +405,30 @@ export function buildInvocation(
     default:
       throw new BackendError("bad_request", `${backend.adapter} is not a CLI adapter`);
   }
+}
+
+/**
+ * The length of the command line Windows gets, which Node makes for an .exe such as agy's. Each
+ * argument is counted as quoted, though Node leaves the quotes off one that doesn't need them. A
+ * double quote gains a backslash, and backslashes are doubled before one or at the end.
+ */
+function commandLineLength(command: string, args: string[]): number {
+  let length = 0;
+  for (const arg of [command, ...args]) {
+    length += arg.length + 3; // The quotes around it, and a space or the final zero.
+    let backslashes = 0;
+    for (let index = 0; index < arg.length; index++) {
+      const char = arg[index];
+      if (char === "\\") {
+        backslashes++;
+        continue;
+      }
+      if (char === '"') length += backslashes + 1;
+      backslashes = 0;
+    }
+    length += backslashes;
+  }
+  return length;
 }
 
 /** An empty folder, so CLIs pick up no repo files or project instructions. */
@@ -622,11 +650,18 @@ export function createCliAdapter(
     ];
     const failed = (output: string, code: number | null) =>
       classifyFailure(redactKeys(output, keys), command, code);
-    const child = spawn(command, args, {
-      cwd: input.folder || sandboxDir(),
-      env: childVariables,
-      ...TREE_OPTIONS,
-    });
+    const cwd = input.folder || sandboxDir();
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(command, args, { cwd, env: childVariables, ...TREE_OPTIONS });
+    } catch (error) {
+      // Only its code, since the message can quote an argument, such as the prompt.
+      const code = (error as NodeJS.ErrnoException).code;
+      throw new BackendError(
+        "unavailable",
+        `Could not start ${command}${code ? ` (${code})` : ""}`,
+      );
+    }
     const tree = processTree(child);
 
     let spawnError: Error | undefined;

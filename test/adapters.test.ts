@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { getEventListeners } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -208,6 +209,62 @@ test("agy takes a prompt too long for its command line on stdin, on every OS", (
   // JSON too, since agy reports its usage nowhere else.
   assert.equal(short.args[short.args.indexOf("--output-format") + 1], "stream-json");
   assert.equal(short.json, true);
+});
+
+/** The longest repeat of `unit` that agy is given as an argument, and the arguments it comes in. */
+function longestArgument(unit: string, overrides: Partial<Backend> = {}) {
+  const backend = makeBackend({ id: "c", adapter: "agy", command: process.execPath, ...overrides });
+  const build = (count: number) => buildInvocation(backend, unit.repeat(count));
+  let fits = 1;
+  let tooLong = 40_000;
+  while (tooLong - fits > 1) {
+    const middle = Math.floor((fits + tooLong) / 2);
+    if (build(middle).stdin === undefined) fits = middle;
+    else tooLong = middle;
+  }
+  return { length: fits * unit.length, args: build(fits).args, over: build(fits + 1) };
+}
+
+for (const [name, unit] of [
+  ["prose", "x"],
+  ["quotes", '"'],
+  ["half quotes", 'x"'],
+  ["backslashes", "\\"],
+  ["backslashes before quotes", '\\\\"'],
+  ["three-byte text", "語"],
+  ["emoji", "😀"],
+] as const) {
+  test(`the longest agy prompt of ${name} passed as an argument can be started`, () => {
+    const { args, over } = longestArgument(unit);
+    // Node refuses agy's flags, but only once it has started.
+    const { error, status } = spawnSync(process.execPath, args, { windowsHide: true });
+    assert.equal(error, undefined);
+    assert.notEqual(status, null);
+    // Linux's limit for one argument, with the zero byte that ends it.
+    assert.ok(args.every((arg) => Buffer.byteLength(arg) < 128 * 1024));
+    const sent = JSON.parse(over.stdin ?? "") as { message: { content: string } };
+    assert.equal(sent.message.content, args.at(-1) + unit);
+  });
+}
+
+test("agy's prompt is measured as escaped, along with the rest of the command line", () => {
+  const prose = longestArgument("x").length;
+  assert.ok(prose > 30_000, String(prose));
+  assert.ok(longestArgument('"').length <= prose / 2);
+  assert.ok(longestArgument("\\").length <= prose / 2);
+  // Backslashes with no quote after them aren't escaped.
+  assert.ok(longestArgument("\\x").length >= prose - 1);
+  assert.equal(longestArgument("x", { model: `test-model${"m".repeat(500)}` }).length, prose - 500);
+  assert.equal(
+    longestArgument("x", { command: process.execPath + "c".repeat(500) }).length,
+    prose - 500,
+  );
+});
+
+test("agy takes a prompt with a zero byte on stdin, since no argument can hold one", () => {
+  const { args, stdin } = buildInvocation(makeBackend({ id: "c", adapter: "agy" }), "a\0b");
+  assert.deepEqual(args.slice(-2), ["-p", ""]);
+  assert.deepEqual(JSON.parse(stdin ?? ""), { event: "user", message: { content: "a\0b" } });
 });
 
 test("Codex runs one tool-free turn that reads the prompt from stdin", () => {
@@ -492,6 +549,25 @@ test("CLI adapter streams stdout", async () => {
   assert.equal(textOf(events), "hello from cli");
 });
 
+test("a CLI whose spawn throws fails as unavailable and leaves no timer or listener", async (t) => {
+  const throwing = (() => {
+    throw Object.assign(new Error("spawn ENAMETOOLONG hello"), { code: "ENAMETOOLONG" });
+  }) as SpawnFn;
+  const { signal } = new AbortController();
+  const timers = t.mock.method(globalThis, "setTimeout");
+  await assert.rejects(
+    drain(createCliAdapter(throwing), makeBackend({ id: "c", adapter: "agy" }), input({ signal })),
+    (error) => {
+      assert.ok(error instanceof BackendError);
+      assert.equal(error.kind, "unavailable");
+      assert.equal(error.message, "Could not start agy (ENAMETOOLONG)");
+      return true;
+    },
+  );
+  assert.equal(timers.mock.callCount(), 0);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+});
+
 test("CLI adapter answers a long agy chat from agy's JSON output", async () => {
   // Reads the stream-json message on stdin and answers with the prompt's length, as agy would.
   const script = `
@@ -641,7 +717,7 @@ test("Codex's image files are deleted when the run fails, is cancelled or can't 
   }) as SpawnFn;
   await assert.rejects(
     drain(createCliAdapter(throwing), codex, input({ attachments: [PNG] })),
-    /spawn EPERM/,
+    (error: BackendError) => error.kind === "unavailable",
   );
 
   for (const images of [failing.images, hanging.images, unstartable]) {

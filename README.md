@@ -10,7 +10,7 @@ Extracted from [model-switchboard](https://github.com/grffn9/model-switchboard).
 ## Install
 
 ```bash
-npm install github:grffn9/model-backends#v0.15.0
+npm install github:grffn9/model-backends#v0.20.0
 ```
 
 ### Stay up to date
@@ -75,7 +75,7 @@ for await (const event of runWithFallback({
 | `checkBackend`, `describeProviders`                    | Whether each backend is set up, and how to link each account (key URL, CLI install and sign-in).                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `LocalServers`, `isLocalBackend`                       | Whether the model servers on this computer (Ollama, LM Studio) answer. `refresh(backends)` asks them, and `reason` goes to `checkBackend` or `describeProviders` so a stopped one is unavailable.                                                                                                                                                                                                                                                                                                                                          |
 | `LiveUsage`, `defaultReaders`                          | Reads real usage: Copilot credits, Claude 5-hour and weekly percentages, Codex windows and credits, and the plan each of those three reports (`get(id).plan`, as the provider names it: GitHub's `copilot_plan`, such as `individual`; the `subscriptionType` Claude Code stores with its sign-in, such as `max`, since Claude's usage reply names none; OpenAI's `plan_type`, such as `plus`), and the quota of each Antigravity model group (`agy usage`, agy 1.5.22 or later), read in the background because agy can be slow to start. |
-| `ModelLists`, `defaultListers`                         | The models each account can use, from the provider: `agy models`, and the OpenAI-compatible, Gemini and Anthropic models endpoints.                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `ModelLists`, `defaultListers`                         | The models each account can use, from the provider: `agy models`, and the OpenAI-compatible, Gemini and Anthropic models endpoints. One instance can serve the host and many people (see [below](#connect-each-persons-own-ai)).                                                                                                                                                                                                                                                                                                           |
 | `UsageLedger`                                          | SQLite (`node:sqlite`) record of calls, caps you set and cooldowns. A call that was cancelled, timed out or was refused counts toward caps if it reported usage. It never stores prompt text.                                                                                                                                                                                                                                                                                                                                              |
 | `withoutSecrets`                                       | Strips API keys and OAuth client secrets from a child process environment, so a subscription CLI is never billed as API.                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `BackendError`                                         | Every failure has a `kind`: `rate_limit`, `auth`, `unavailable`, `timeout`, `bad_request`, `refused` or `cancelled`. Its message never holds the key in use: a provider that quotes it, as Google does for a suspended key, is shown saying `[key]`. So is a CLI that quotes an MCP server's variables, or a token on its command line.                                                                                                                                                                                                    |
@@ -187,6 +187,16 @@ if (account) live.get(account); // the account, not its id: an id finds only the
 ```
 
 Each person's reading is cached under a hash of their token, in memory only, so nobody gets another's. The token is a non-enumerable field of the account's `liveUsage`: it is left out when the account is printed, copied or sent to a page, and such a copy reads nothing. A reader of your own must use `account.liveUsage.token` whenever `account.liveUsage.person` is set. Claude usage stays off for people, since reading it means reading their Claude credential, which [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance) rule out.
+
+One `ModelLists` can serve everyone too. Backends from `forUser` are listed with the person's own key:
+
+```ts
+const lists = new ModelLists(defaultListers());
+await lists.refresh(own.backends);
+for (const backend of own.backends) lists.get(backend); // the backend, not its account id
+```
+
+`get(accountId)` finds only the host's list. A backend from `forUser` finds that person's list and error, or nothing before the first refresh, and never the host's. Lists are cached in memory under a hash of the person's key, and a person no refresh has asked for in a day is dropped.
 
 ### Plans, and what their providers allow
 
