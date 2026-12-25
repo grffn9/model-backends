@@ -8,7 +8,7 @@ import { childEnv } from "./adapters/cli.ts";
 import { claudeCredential } from "./claude-auth.ts";
 import { EFFORT_SLOT } from "./effort.ts";
 import { isLocalBackend } from "./local-servers.ts";
-import { redactKeys, secretsIn } from "./redact.ts";
+import { keysInUse, redactKeys, secretsIn } from "./redact.ts";
 import { runCli } from "./run-cli.ts";
 import type { RunCli } from "./run-cli.ts";
 import { EFFORTS } from "./types.ts";
@@ -226,7 +226,9 @@ export function modelLister(adapter: string, deps: ListerDeps = {}): ModelLister
           signal,
           childEnvironment,
         ).catch((error: unknown) => {
-          throw new ModelListError(error instanceof Error ? error.message : "agy models failed");
+          const message = error instanceof Error ? error.message : "agy models failed";
+          const keys = [...keysInUse(backend, env), ...secretsIn(childEnvironment)];
+          throw new ModelListError(redactKeys(message, keys));
         });
         const models = parseAgyModels(output);
         if (!models.length) {

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { runCli as runCliCommand } from "./run-cli.ts";
 import type { RunCli } from "./run-cli.ts";
-import { redactKeys } from "./redact.ts";
+import { redactKeys, secretsIn } from "./redact.ts";
 import { withoutSecrets } from "./secret-env.ts";
 import type {
   Account,
@@ -713,7 +713,10 @@ export function antigravityReader(deps: ReaderDeps = {}): Reader<LimitUsage[]> {
         ...withoutSecrets(env),
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : "agy usage failed";
+      const message = redactKeys(
+        error instanceof Error ? error.message : "agy usage failed",
+        secretsIn(env),
+      );
       throw new LiveUsageError(
         AGY_SIGNED_OUT.test(message) ? "No Antigravity sign-in. Run agy once to sign in" : message,
       );
