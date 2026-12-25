@@ -1998,14 +1998,19 @@ function failingClaudeApi(status: number, type: string, headers: Record<string, 
 for (const [status, type, kind] of [
   [400, "invalid_request_error", "bad_request"],
   [401, "authentication_error", "auth"],
+  [402, "billing_error", "rate_limit"],
   [403, "permission_error", "auth"],
   [404, "not_found_error", "unavailable"],
+  [409, "conflict_error", "unavailable"],
+  [413, "request_too_large", "bad_request"],
+  [422, "invalid_request_error", "bad_request"],
   [429, "rate_limit_error", "rate_limit"],
   [500, "api_error", "unavailable"],
+  [500, "timeout_error", "unavailable"],
   [504, "timeout_error", "unavailable"],
   [529, "overloaded_error", "unavailable"],
 ] as const) {
-  test(`a Claude API ${status} fails as ${kind}, with Claude's message`, async () => {
+  test(`a Claude API ${status} ${type} fails as ${kind}, with Claude's message`, async () => {
     process.env.TEST_KEY = "sk-test";
     failingClaudeApi(status, type);
     await assert.rejects(drain(anthropicAdapter, claudeBackend), (error: BackendError) => {
@@ -2015,6 +2020,47 @@ for (const [status, type, kind] of [
       assert.equal(error.retryAfterMs, undefined);
       return true;
     });
+  });
+}
+
+// https://platform.claude.com/docs/en/api/handle-errors#handle-an-error-in-a-stream
+for (const [type, kind] of [
+  ["invalid_request_error", "bad_request"],
+  ["authentication_error", "auth"],
+  ["billing_error", "rate_limit"],
+  ["permission_error", "auth"],
+  ["not_found_error", "unavailable"],
+  ["request_too_large", "bad_request"],
+  ["rate_limit_error", "rate_limit"],
+  ["api_error", "unavailable"],
+  ["timeout_error", "unavailable"],
+  ["overloaded_error", "unavailable"],
+  ["an_error_added_later", "unavailable"],
+] as const) {
+  test(`a Claude ${type} in a stream fails as ${kind}, after what came before it`, async () => {
+    process.env.TEST_KEY = "sk-test";
+    const reply = claudeSse([
+      claudeStart({ input_tokens: 3, output_tokens: 1 }),
+      ...claudeText("Hi"),
+      { type: "error", error: { type, message: "No luck" } },
+    ]);
+    const seen = fakeClaudeApi(200, [], reply);
+    const events: OutputEvent[] = [];
+    await assert.rejects(
+      async () => {
+        for await (const event of anthropicAdapter(claudeBackend, input())) events.push(event);
+      },
+      (error: BackendError) => {
+        assert.ok(error instanceof BackendError);
+        assert.equal(error.kind, kind);
+        assert.match(error.message, /^No luck/);
+        assert.equal(error.retryAfterMs, undefined);
+        return true;
+      },
+    );
+    assert.equal(textOf(events), "Hi");
+    assert.deepEqual(usageOf(events), [{ type: "usage", inputTokens: 3, outputTokens: 1 }]);
+    assert.equal(seen.length, 1);
   });
 }
 
