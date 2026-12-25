@@ -16,15 +16,15 @@ const ROLLING_MS: Record<Exclude<LimitWindow, "month">, number> = {
 const BUSY_MS = 5_000;
 
 /**
- * Calls that count toward caps. One stopped or refused before it answered counts, as a request too,
- * only if its provider reported usage: with none reported, or zeros, it used no quota. Other
- * failures are logged but not counted.
+ * Calls whose reported usage counts, toward caps and in a job's totals alike. A failed call of any
+ * kind is one if its provider reported some usage: with none reported, or zeros, it used no quota.
  */
-const COUNTED = `(status IN ('ok','partial')
-  OR (status IN ('cancelled','timeout','refused') AND estimated = 0
-      AND (input_tokens + output_tokens > 0 OR usd > 0)))`;
-/** Calls that consumed quota, or may have: a call cut off can be billed for what it had used. */
-const MAY_HAVE_COST = "('ok','partial','cancelled','timeout')";
+const REPORTED = `(estimated = 0 AND (status IN ('ok','partial')
+  OR input_tokens + output_tokens > 0 OR usd > 0 OR cost_usd > 0 OR credits > 0))`;
+/** Calls that count toward caps, as a request too. One that answered counts even if unreported. */
+const COUNTED = `(status IN ('ok','partial') OR ${REPORTED})`;
+/** Calls that reported nothing but may have used quota: one cut off can be billed for its use. */
+const UNREPORTED = "(estimated = 1 AND status IN ('ok','partial','cancelled','timeout'))";
 
 export interface CallRecord {
   ts: number;
@@ -65,7 +65,7 @@ export interface CallRecord {
 export interface JobUsage {
   job: string;
   stage: string;
-  /** Calls that reported their usage, which the sums cover. */
+  /** Calls that reported their usage, failed ones that used some included. The sums cover these. */
   calls: number;
   /** Calls that used quota, or may have, and reported nothing, so they aren't in the sums. */
   unreported: number;
@@ -372,25 +372,24 @@ export class UsageLedger {
 
   /**
    * What each job's calls reported, by stage, for the jobs named or, with none named, every job.
-   * Only calls that reported their usage are summed; the rest are counted as unreported.
+   * Only calls that reported their usage are summed; ones that may have used quota
+   * without reporting it are counted as unreported.
    */
   jobUsage(jobs?: string[]): JobUsage[] {
     if (jobs && !jobs.length) return [];
-    const reported = `estimated = 0 AND status IN ${MAY_HAVE_COST}`;
-    const sum = (column: string) => `COALESCE(SUM(CASE WHEN ${reported} THEN ${column} END), 0)`;
+    const sum = (column: string) => `COALESCE(SUM(CASE WHEN ${REPORTED} THEN ${column} END), 0)`;
     return this.db
       .prepare(
         `SELECT job, COALESCE(stage, '') AS stage,
-                SUM(CASE WHEN ${reported} THEN 1 ELSE 0 END) AS calls,
-                SUM(CASE WHEN estimated = 1 AND status IN ${MAY_HAVE_COST} THEN 1 ELSE 0 END)
-                  AS unreported,
+                SUM(CASE WHEN ${REPORTED} THEN 1 ELSE 0 END) AS calls,
+                SUM(CASE WHEN ${UNREPORTED} THEN 1 ELSE 0 END) AS unreported,
                 ${sum("input_tokens")} AS inputTokens,
                 ${sum("cached_input_tokens")} AS cachedInputTokens,
                 ${sum("cache_write_tokens")} AS cacheWriteTokens,
                 ${sum("output_tokens")} AS outputTokens,
                 ${sum("reasoning_tokens")} AS reasoningTokens,
-                SUM(CASE WHEN ${reported} THEN cost_usd END) AS costUsd,
-                SUM(CASE WHEN ${reported} THEN credits END) AS credits
+                SUM(CASE WHEN ${REPORTED} THEN cost_usd END) AS costUsd,
+                SUM(CASE WHEN ${REPORTED} THEN credits END) AS credits
          FROM calls
          WHERE job IS NOT NULL ${jobs ? `AND job IN (${jobs.map(() => "?").join(", ")})` : ""}
          GROUP BY job, COALESCE(stage, '')

@@ -9,9 +9,21 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { UsageLedger, windowStart } from "../src/usage.ts";
 import type { CallRecord } from "../src/usage.ts";
+import type { FailureKind } from "../src/types.ts";
 import { makeAccount } from "./helpers.ts";
 
 const NOW = Date.UTC(2026, 10, 23, 12);
+
+// Keyed by kind, so a new one fails the typecheck until it is tested here.
+const FAILURES = Object.keys({
+  rate_limit: true,
+  auth: true,
+  unavailable: true,
+  timeout: true,
+  bad_request: true,
+  refused: true,
+  cancelled: true,
+} satisfies Record<FailureKind, true>);
 
 function call(overrides: Partial<CallRecord> = {}): CallRecord {
   return {
@@ -42,13 +54,13 @@ test("headroom reflects weighted requests inside the window", () => {
 test("failed calls with no output do not consume quota", () => {
   const ledger = new UsageLedger(":memory:");
   const account = makeAccount("main", { limits: [{ window: "day", requests: 2 }] });
-  ledger.record(call({ status: "rate_limit" }));
+  ledger.record(call({ status: "rate_limit", inputTokens: 0, outputTokens: 0, estimated: true }));
   ledger.record(call({ status: "partial" }));
   assert.equal(ledger.headroom(account, NOW).headroom, 0.5);
   ledger.close();
 });
 
-for (const status of ["cancelled", "timeout", "refused"]) {
+for (const status of FAILURES) {
   test(`a ${status} call that reported usage counts toward every cap, and sets the reset`, () => {
     const ledger = new UsageLedger(":memory:");
     const account = makeAccount("main", {
@@ -85,6 +97,31 @@ for (const status of ["cancelled", "timeout", "refused"]) {
     assert.deepEqual(
       limits.map((limit) => limit.resetsAt),
       [null, null, null],
+    );
+    ledger.close();
+  });
+
+  test(`a job's totals cover the ${status} calls that count toward caps`, () => {
+    const ledger = new UsageLedger(":memory:");
+    const account = makeAccount("main", {
+      limits: [{ window: "day", requests: 10, tokens: 1000 }],
+    });
+    const none = { status, job: "j", inputTokens: 0, outputTokens: 0 };
+    ledger.record(call({ status, job: "j", costUsd: 2 }));
+    // Billed in credits or dollars alone.
+    ledger.record(call({ ...none, credits: 3 }));
+    ledger.record(call({ ...none, costUsd: 1 }));
+    ledger.record(call(none));
+    const [usage] = ledger.jobUsage(["j"]);
+    assert.ok(usage);
+    const { calls, unreported, inputTokens, outputTokens, costUsd, credits } = usage;
+    assert.deepEqual(
+      { calls, unreported, inputTokens, outputTokens, costUsd, credits },
+      { calls: 3, unreported: 0, inputTokens: 10, outputTokens: 20, costUsd: 3, credits: 3 },
+    );
+    assert.deepEqual(
+      ledger.headroom(account, NOW).limits.map((limit) => limit.used),
+      [calls, inputTokens + outputTokens],
     );
     ledger.close();
   });
