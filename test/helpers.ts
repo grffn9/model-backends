@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { TestContext } from "node:test";
 import type { Account, Backend, GenerateInput, OutputEvent } from "../src/types.ts";
 
 export function makeBackend(overrides: Partial<Backend> & { id: string }): Backend {
@@ -70,6 +71,25 @@ export function antFolder(
 
 export function removeAntFolders(): void {
   for (const dir of antFolders.splice(0)) rmSync(dir, { recursive: true, force: true });
+}
+
+/**
+ * Gives one test a temp folder of its own. The test files run in processes of their own that share
+ * the usual one, so another's CLI run would delete the old image files a test puts there.
+ */
+export function ownTempFolder(t: TestContext): string {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-test-"));
+  const names = ["TMPDIR", "TEMP", "TMP"];
+  const saved = names.map((name) => process.env[name]);
+  for (const name of names) process.env[name] = folder;
+  t.after(() => {
+    names.forEach((name, index) => {
+      if (saved[index] === undefined) delete process.env[name];
+      else process.env[name] = saved[index];
+    });
+    rmSync(folder, { recursive: true, force: true });
+  });
+  return folder;
 }
 
 export interface FakeRequest {
