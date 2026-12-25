@@ -1,3 +1,4 @@
+import { redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
 
 export function parseRetryAfter(value: string | null | undefined): number | undefined {
@@ -29,6 +30,54 @@ export function errorFromStatus(
   return new BackendError("bad_request", message);
 }
 
+/** The error a host sends inside a stream, once its HTTP status has already said 200. */
+export interface StreamError {
+  code?: number | string | null;
+  status?: number | string | null;
+  type?: string | null;
+  message?: string;
+  /** Sent by OpenRouter. https://openrouter.ai/docs/api/reference/errors-and-debugging */
+  metadata?: { error_type?: string } | null;
+}
+
+/**
+ * The names OpenAI gives the failures it answers with a 429.
+ * https://developers.openai.com/api/docs/guides/error-codes
+ */
+const LIMIT_NAMES: readonly unknown[] = [
+  "rate_limit_exceeded",
+  "rate_limit_error",
+  "slow_down",
+  "insufficient_quota",
+  "credit_balance_exhausted",
+  "organization_spend_limit_exceeded",
+  "project_spend_limit_exceeded",
+  "api_key_spend_limit_exceeded",
+  "organization_usage_limit_exceeded",
+];
+
+/** The HTTP status an error event names. A host's own numbering, such as 1302, isn't one. */
+function statusOf({ code, status, type }: StreamError): number | undefined {
+  const named = [code, status].map(Number).find((n) => Number.isInteger(n) && n >= 400 && n < 600);
+  return named ?? ([code, type].some((name) => LIMIT_NAMES.includes(name)) ? 429 : undefined);
+}
+
+/** The failure an error event in a stream stands for, as errorFromStatus has it, without the keys. */
+export function errorFromEvent(
+  error: StreamError,
+  keys: readonly (string | undefined)[],
+): BackendError {
+  const message = typeof error.message === "string" ? error.message : "Stream error";
+  const detail = redactKeys(message, keys);
+  const reason = error.metadata?.error_type;
+  // OpenRouter gives these a 403, which would read as a rejected key.
+  if (reason === "content_policy_violation" || reason === "refusal") {
+    return new BackendError("refused", detail);
+  }
+  const status = statusOf(error);
+  return status ? errorFromStatus(status, detail) : new BackendError("unavailable", detail);
+}
+
 /** The failure a thrown error stands for. Its message can hold the key: see redactError. */
 export function errorFromFetch(error: unknown, signal: AbortSignal): BackendError {
   if (error instanceof BackendError) return error;
@@ -39,7 +88,7 @@ export function errorFromFetch(error: unknown, signal: AbortSignal): BackendErro
   );
 }
 
-/** Yields the data payload of each server-sent event. */
+/** Yields the data payload of each server-sent event. Stopping early cancels the body. */
 export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buffer = "";
@@ -70,6 +119,9 @@ export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator
       if (done) return;
     }
   } finally {
+    // Tells the host to stop generating; does nothing once the body has ended. Not awaited, and its
+    // failure ignored, so it can't delay or replace the error that ended the loop.
+    reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
