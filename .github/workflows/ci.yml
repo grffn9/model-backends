@@ -9,8 +9,18 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  checks:
+    name: checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        # The steps are bash scripts, and Windows would run them in PowerShell.
+        shell: bash
     steps:
       - uses: actions/checkout@v7
 
@@ -52,3 +62,18 @@ jobs:
       - name: Nothing to check yet
         if: steps.detect.outputs.node != 'true' && steps.detect.outputs.python != 'true'
         run: echo "No package.json, pyproject.toml or requirements.txt yet. Add the stack, then CI runs its checks."
+
+  # The ruleset on main requires a check named "check". It passes only when every system did.
+  # always() matters: without it a failure would skip this job, and GitHub counts skipped as passed.
+  check:
+    needs: checks
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every system passed
+        env:
+          RESULT: ${{ needs.checks.result }}
+        run: |
+          echo "checks: $RESULT"
+          [ "$RESULT" = success ]
