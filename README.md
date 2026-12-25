@@ -117,6 +117,12 @@ In Claude Code and Copilot these win over a server of the same name set up there
 
 Pass `cliSettings` with `folder` to give an agent run settings of its own, used over the CLI's for that run. Nothing is written to the folder or to the CLI's settings, and chats ignore it. `claude` takes what Claude Code's `settings.json` does, such as `hooks`, and goes to `--settings` as a temp file only you can read, removed when the run ends. `codex` takes numbers and switches by their `config.toml` key, such as `{ tool_output_token_limit: 4000 }`, and goes to `-c`. Copilot and Antigravity get none.
 
+## Stopping a CLI
+
+A cancel or timeout stops the CLI and the commands it started. Windows ends them at once. On macOS and Linux they get SIGTERM, then SIGKILL after 5 seconds. A command that moved to a process group of its own is found with `ps`, so where that is missing (some slim containers) or its parent has already gone, it may be missed.
+
+Each CLI there leads its own process group, so while one is running the library listens for SIGINT, SIGQUIT, SIGHUP and SIGTERM and passes them on, since a terminal's Ctrl+C no longer reaches it directly. Your app still ends, or runs its own handlers, as it would have. If it handles SIGTERM, its CLIs are left running until it cancels them or exits. A spawn function of your own needs to pass on the options it is given, `detached` included.
+
 ## Token usage
 
 Every adapter yields a `usage` event with the tokens its provider reported: `inputTokens` (cache reads and writes included) and `outputTokens` (reasoning included), plus `cachedInputTokens`, `cacheWriteTokens`, `reasoningTokens`, `costUsd` and Copilot AI `credits` where the provider gives them. A call with no `usage` event reported nothing, so any count for it is a guess.
