@@ -152,6 +152,34 @@ test("cooldowns apply until they expire and can be cleared", () => {
   ledger.close();
 });
 
+test("extending a pause only lengthens it, while setting one replaces it", () => {
+  const ledger = new UsageLedger(":memory:");
+  const account = makeAccount("main");
+  const paused = () => {
+    const { cooldownUntil, cooldownReason } = ledger.headroom(account, NOW);
+    return [cooldownUntil, cooldownReason];
+  };
+  const pausedModel = () => {
+    const model = ledger.modelCooldown("main", NOW);
+    return [model?.until, model?.reason];
+  };
+  const both = (change: "set" | "extend", ms: number, reason: string) => {
+    ledger[`${change}Cooldown`]("main", NOW + ms, reason);
+    ledger[`${change}ModelCooldown`]("main", NOW + ms, reason);
+  };
+  for (const [change, ms, reason, expected] of [
+    ["extend", 2000, "first", [NOW + 2000, "first"]],
+    ["extend", 1000, "shorter", [NOW + 2000, "first"]],
+    ["extend", 3000, "longer", [NOW + 3000, "longer"]],
+    ["set", 500, "replaced", [NOW + 500, "replaced"]],
+  ] as const) {
+    both(change, ms, reason);
+    assert.deepEqual(paused(), expected);
+    assert.deepEqual(pausedModel(), expected);
+  }
+  ledger.close();
+});
+
 test("usage details, job and stage are kept and read back", () => {
   const ledger = new UsageLedger(":memory:");
   ledger.record(

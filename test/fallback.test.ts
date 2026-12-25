@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { runWithFallback } from "../src/fallback.ts";
 import type { FallbackOptions, RunEvent } from "../src/fallback.ts";
 import { BackendError } from "../src/types.ts";
-import type { Adapter } from "../src/types.ts";
+import { LiveUsage } from "../src/live-usage.ts";
+import type { Adapter, LimitUsage } from "../src/types.ts";
 import { UsageLedger } from "../src/usage.ts";
 import { fails, makeAccount, makeBackend, replies } from "./helpers.ts";
 import type { Script } from "./helpers.ts";
@@ -453,4 +454,84 @@ test("a run that timed out with only steps shown uses up the cap its usage passe
   await assert.rejects(run(options), { message: "No backend is available" });
   assert.deepEqual(calls, ["a"]);
   ledger.close();
+});
+
+test("a limit with no reset time keeps the longer pause an earlier run set", async () => {
+  const hour = 3_600_000;
+  for (const limitScope of ["account", "model"] as const) {
+    const ledger = new UsageLedger(":memory:");
+    const account = makeAccount("main", { limitScope });
+    const backends = [makeBackend({ id: "a" })];
+    // Both runs start before either hits the limit; the one told the reset time fails first.
+    let firstFailed = () => {};
+    const first = new Promise<void>((resolve) => (firstFailed = resolve));
+    const hitsLimit = (wait: Promise<void>, retryAfterMs?: number) =>
+      run({
+        backends,
+        adapters: {
+          // eslint-disable-next-line require-yield
+          openai: async function* () {
+            await wait;
+            throw new BackendError("rate_limit", "Too many requests", retryAfterMs);
+          },
+        },
+        accounts: new Map([["main", account]]),
+        ledger,
+      });
+    const second = assert.rejects(hitsLimit(first), { kind: "rate_limit" });
+    await assert.rejects(hitsLimit(Promise.resolve(), 5 * hour), { kind: "rate_limit" });
+    firstFailed();
+    await second;
+    const until =
+      limitScope === "model"
+        ? ledger.modelCooldown("a", NOW)?.until
+        : ledger.headroom(account, NOW).cooldownUntil;
+    assert.equal(until, NOW + 5 * hour, limitScope);
+    ledger.close();
+  }
+});
+
+test("a used-up live limit skips a backend only until its window resets", async () => {
+  const usedUp = (resetsAt: number | null, extra: Partial<LimitUsage> = {}): LimitUsage => ({
+    window: "5h",
+    metric: "percent",
+    used: 100,
+    limit: 100,
+    remaining: 0,
+    resetsAt,
+    ...extra,
+  });
+  const model = { model: "m-one" };
+  const balance = usedUp(null, { window: "balance", metric: "credits" });
+  const cases: [string, LimitUsage[], boolean][] = [
+    ["account, reset ahead", [usedUp(NOW + 1)], false],
+    ["account, no reset time", [usedUp(null)], false],
+    ["account, reset now", [usedUp(NOW)], true],
+    ["account, one of two reset", [usedUp(NOW - 1), usedUp(NOW + 1, { window: "week" })], false],
+    // Credits are overflow, so an empty balance doesn't matter once the window is open again.
+    ["account, reset with no credits", [usedUp(NOW - 1), balance], true],
+    ["model, reset ahead", [usedUp(NOW + 1, model)], false],
+    ["model, reset passed", [usedUp(NOW - 1, model)], true],
+    [
+      "model, one of two reset",
+      [usedUp(NOW - 1, model), usedUp(NOW + 1, { ...model, window: "week" })],
+      false,
+    ],
+  ];
+  for (const [name, limits, runs] of cases) {
+    const live = new LiveUsage({ copilot: async () => ({ limits, plan: null }) });
+    const account = makeAccount("main", { liveUsage: { source: "copilot" } });
+    await live.refresh([account]);
+    assert.deepEqual(live.get(account).limits, limits, name);
+    const { adapters, calls } = scripted({ a: replies("ok") });
+    const result = run({
+      backends: [makeBackend({ id: "a", model: "m-one" })],
+      adapters,
+      accounts: new Map([["main", account]]),
+      live,
+    });
+    if (runs) await result;
+    else await assert.rejects(result, { message: "No backend is available" }, name);
+    assert.deepEqual(calls, runs ? ["a"] : [], name);
+  }
 });
