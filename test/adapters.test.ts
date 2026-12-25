@@ -943,6 +943,129 @@ test("SSE parser handles events split across chunks", async () => {
   assert.deepEqual(seen, ["one", "two"]);
 });
 
+/** A body that stays open, as a host's does while it generates, and notes when it is cancelled. */
+function openBody(start: string, onCancel: () => void | Promise<void>) {
+  return new ReadableStream<Uint8Array>({
+    start: (controller) => controller.enqueue(new TextEncoder().encode(start)),
+    cancel: onCancel,
+  });
+}
+
+test("a caller that stops reading cancels the response, on both adapters", async () => {
+  process.env.TEST_KEY = "key";
+  const openai = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const cases: [Adapter, Backend, string][] = [
+    [openaiAdapter, openai, '{"choices":[{"delta":{"content":"Hi"}}]}'],
+    [geminiAdapter, geminiBackend, geminiChunk("Hi")],
+  ];
+  for (const [adapter, backend, chunk] of cases) {
+    let cancelled = false;
+    const body = openBody(`data: ${chunk}\n\n`, () => void (cancelled = true));
+    globalThis.fetch = (async () => new Response(body)) as unknown as typeof fetch;
+    for await (const event of adapter(backend, input())) {
+      assert.equal(event.type, "text");
+      break;
+    }
+    assert.ok(cancelled, backend.adapter);
+  }
+});
+
+test("cancelling the response neither hides the error that stopped it nor holds it up", async () => {
+  const endings = [
+    () => Promise.reject(new Error("cancel failed")),
+    () => new Promise<void>(() => {}),
+  ];
+  for (const ending of endings) {
+    let cancelled = false;
+    const body = openBody("data: one\n\n", () => {
+      cancelled = true;
+      return ending();
+    });
+    await assert.rejects(async () => {
+      for await (const payload of readSse(body)) throw new Error(`stopped at ${payload}`);
+    }, /^Error: stopped at one$/);
+    assert.ok(cancelled);
+  }
+  const broken = new ReadableStream<Uint8Array>({
+    start: (controller) => controller.error(new Error("connection lost")),
+  });
+  await assert.rejects(async () => {
+    await readSse(broken).next();
+  }, /^Error: connection lost$/);
+});
+
+test("an error event in a stream has the kind its status would have", async () => {
+  process.env.TEST_KEY = "sk-stream-secret";
+  const openai = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const kindOf = async (adapter: Adapter, backend: Backend, error: unknown) => {
+    globalThis.fetch = (async () =>
+      sseResponse([JSON.stringify({ error })])) as unknown as typeof fetch;
+    let kind: FailureKind | undefined;
+    await assert.rejects(drain(adapter, backend), (thrown: BackendError) => {
+      assert.doesNotMatch(thrown.message, /sk-s/);
+      kind = thrown.kind;
+      return true;
+    });
+    return kind;
+  };
+  // The key straddles the 300 characters an error keeps, so it must go before the cut.
+  const message = `${"x".repeat(295)}sk-stream-secret`;
+  for (const [adapter, backend] of [
+    [openaiAdapter, openai],
+    [geminiAdapter, geminiBackend],
+  ] as const) {
+    const cases: [unknown, FailureKind][] = [
+      [{ code: 429, message }, "rate_limit"],
+      [{ code: "429", message }, "rate_limit"],
+      [{ status: 402, message }, "rate_limit"],
+      [{ code: 401, message }, "auth"],
+      [{ code: 400, message }, "bad_request"],
+      [{ code: 503, message }, "unavailable"],
+      [{ code: 429 }, "rate_limit"],
+      // A host's own numbering is not an HTTP status.
+      [{ code: 1302, message }, "unavailable"],
+      [{ message }, "unavailable"],
+    ];
+    for (const [error, kind] of cases) {
+      assert.equal(await kindOf(adapter, backend, error), kind, JSON.stringify(error));
+    }
+  }
+  // OpenAI names its limits, and OpenRouter sends a content filter's stop as a 403.
+  for (const error of [
+    { code: "rate_limit_exceeded" },
+    { code: "credit_balance_exhausted", type: "insufficient_quota" },
+    { code: null, type: "insufficient_quota" },
+  ]) {
+    assert.equal(await kindOf(openaiAdapter, openai, error), "rate_limit", JSON.stringify(error));
+  }
+  assert.equal(
+    await kindOf(openaiAdapter, openai, { code: "context_length_exceeded" }),
+    "unavailable",
+  );
+  for (const error_type of ["content_policy_violation", "refusal"]) {
+    const error = { code: 403, message, metadata: { error_type } };
+    assert.equal(await kindOf(openaiAdapter, openai, error), "refused", error_type);
+  }
+});
+
+test("an OpenAI-compatible content filter stop is a refusal, after the usage it reports", async () => {
+  process.env.TEST_KEY = "key";
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const usage = { type: "usage", inputTokens: 3, outputTokens: 2 };
+  for (const content of ["", "Hel"]) {
+    globalThis.fetch = (async () =>
+      sseResponse([
+        JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] }),
+        '{"choices":[{"delta":{},"finish_reason":"content_filter"}]}',
+        '{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}',
+        "[DONE]",
+      ])) as unknown as typeof fetch;
+    const events = await drainFailing(openaiAdapter, backend, "refused");
+    assert.equal(textOf(events), content);
+    assert.deepEqual(usageOf(events), [usage]);
+  }
+});
+
 test("OpenAI-compatible adapter streams text and usage", async () => {
   process.env.TEST_KEY = "key";
   let sent: { url: string; auth: string | null; body: Record<string, unknown> } | undefined;
@@ -1313,6 +1436,37 @@ test("a Gemini safety stop in the first chunk reports the prompt alone", async (
     ])) as unknown as typeof fetch;
   const events = await drainFailing(geminiAdapter, geminiBackend, "refused");
   assert.deepEqual(events, [{ type: "usage", inputTokens: 4, outputTokens: 0 }]);
+});
+
+test("every Gemini finish reason that blocks an answer is a refusal", async () => {
+  process.env.TEST_KEY = "key";
+  const counts = { promptTokenCount: 4, candidatesTokenCount: 9 };
+  for (const reason of [
+    "RECITATION",
+    "LANGUAGE",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
+    "ESCALATION",
+    "PUP_LIMITED_DISABLED",
+  ]) {
+    globalThis.fetch = (async () =>
+      sseResponse([geminiChunk("", counts, reason)])) as unknown as typeof fetch;
+    // Unlike a safety stop, one of these in the first chunk bills nothing, not even the prompt.
+    assert.deepEqual(await drainFailing(geminiAdapter, geminiBackend, "refused"), [], reason);
+
+    globalThis.fetch = (async () =>
+      sseResponse([
+        geminiChunk("Hel", { promptTokenCount: 4, candidatesTokenCount: 1 }),
+        geminiChunk("", counts, reason),
+      ])) as unknown as typeof fetch;
+    const events = await drainFailing(geminiAdapter, geminiBackend, "refused");
+    const billed = { type: "usage", inputTokens: 4, outputTokens: 1 };
+    assert.deepEqual(usageOf(events).at(-1), billed, reason);
+  }
 });
 
 test("a prompt Gemini blocks is not billed, so its token counts are not usage", async () => {

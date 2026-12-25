@@ -2,7 +2,8 @@ import { applyEffort } from "../effort.ts";
 import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, GenerateInput } from "../types.ts";
-import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
+import { errorFromEvent, errorFromFetch, errorFromStatus, readSse } from "./http.ts";
+import type { StreamError } from "./http.ts";
 
 const BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -28,8 +29,26 @@ interface StreamChunk {
   candidates?: { content?: { parts?: Part[] }; finishReason?: string }[];
   promptFeedback?: { blockReason?: string };
   usageMetadata?: UsageMetadata;
-  error?: { message?: string };
+  error?: StreamError;
 }
+
+/**
+ * The finish reasons that mean Gemini blocked its answer. The others are normal ends or failures.
+ * https://ai.google.dev/api/generate-content#FinishReason
+ */
+const BLOCKED: readonly (string | undefined)[] = [
+  "SAFETY",
+  "RECITATION",
+  "LANGUAGE",
+  "BLOCKLIST",
+  "PROHIBITED_CONTENT",
+  "SPII",
+  "IMAGE_SAFETY",
+  "IMAGE_PROHIBITED_CONTENT",
+  "IMAGE_RECITATION",
+  "ESCALATION",
+  "PUP_LIMITED_DISABLED",
+];
 
 function buildContents({ messages, attachments }: GenerateInput): unknown[] {
   return messages.map((message, index) => {
@@ -86,25 +105,28 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
     }
 
     let usage: UsageMetadata = {};
+    let first = true;
     for await (const payload of readSse(response.body)) {
       const chunk = parseChunk(payload);
-      if (chunk.error) {
-        throw new BackendError("unavailable", chunk.error.message ?? "Stream error");
-      }
+      if (chunk.error) throw errorFromEvent(chunk.error, keys);
       if (chunk.promptFeedback?.blockReason) {
         // A blocked prompt may come with token counts, but it isn't billed, so they aren't usage.
         throw new BackendError("refused", `Blocked by Gemini: ${chunk.promptFeedback.blockReason}`);
       }
       const candidate = chunk.candidates?.[0];
-      const unsafe = candidate?.finishReason === "SAFETY";
-      if (chunk.usageMetadata) {
-        // A safety stop bills the prompt and the chunks before it, but not its own output.
-        // https://ai.google.dev/gemini-api/docs/billing
+      const finishReason = candidate?.finishReason;
+      const blocked = BLOCKED.includes(finishReason);
+      // A block bills the prompt and the chunks before it, but not its own output. In the first
+      // chunk, only a safety stop bills the prompt.
+      // https://ai.google.dev/gemini-api/docs/billing
+      const unbilled = blocked && first && finishReason !== "SAFETY";
+      first = false;
+      if (chunk.usageMetadata && !unbilled) {
         const {
           promptTokenCount = usage.promptTokenCount,
           cachedContentTokenCount = usage.cachedContentTokenCount,
         } = chunk.usageMetadata;
-        usage = unsafe
+        usage = blocked
           ? { ...usage, promptTokenCount, cachedContentTokenCount }
           : { ...usage, ...chunk.usageMetadata };
         const cached = usage.cachedContentTokenCount;
@@ -124,9 +146,7 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
           yield { type: "image", mime: part.inlineData.mimeType, data: part.inlineData.data };
         }
       }
-      if (unsafe) {
-        throw new BackendError("refused", "Blocked by Gemini safety filters");
-      }
+      if (blocked) throw new BackendError("refused", `Blocked by Gemini: ${finishReason}`);
     }
   } catch (error) {
     throw redactError(errorFromFetch(error, input.signal), keys);

@@ -3,12 +3,16 @@ import { isLocalBackend } from "../local-servers.ts";
 import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, Attachment, GenerateInput, OutputEvent } from "../types.ts";
-import { errorFromFetch, errorFromStatus, readSse } from "./http.ts";
+import { errorFromEvent, errorFromFetch, errorFromStatus, readSse } from "./http.ts";
+import type { StreamError } from "./http.ts";
 
 interface StreamChunk {
-  choices?: { delta?: { content?: string | null; refusal?: string | null } }[];
+  choices?: {
+    delta?: { content?: string | null; refusal?: string | null };
+    finish_reason?: string | null;
+  }[];
   usage?: ChunkUsage | null;
-  error?: { message?: string };
+  error?: StreamError;
 }
 
 /** The input tokens that were read from the cache or written to it are part of prompt_tokens. */
@@ -123,15 +127,16 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       } catch {
         continue; // Hosts may send keep-alive comments as data.
       }
-      if (chunk.error) {
-        throw new BackendError("unavailable", chunk.error.message ?? "Stream error");
-      }
-      const { content: text, refusal } = chunk.choices?.[0]?.delta ?? {};
-      if (refusal) refused = true;
+      if (chunk.error) throw errorFromEvent(chunk.error, keys);
+      const choice = chunk.choices?.[0];
+      const { content: text, refusal } = choice?.delta ?? {};
+      // Usage comes in a later chunk, so the refusal waits for the end of the stream.
+      if (refusal || choice?.finish_reason === "content_filter") refused = true;
       if (text) yield { type: "text", text };
       if (chunk.usage) yield usageEvent(chunk.usage);
     }
-    // With a reply schema, OpenAI sends a refusal apart from the reply, which is then empty.
+    // A content filter stopped the reply, or OpenAI refused one with a schema, which it sends apart
+    // from the reply.
     if (refused) throw new BackendError("refused", `${backend.label} declined this request`);
   } catch (error) {
     throw redactError(errorFromFetch(error, input.signal), keys);
