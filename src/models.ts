@@ -3,10 +3,12 @@
  * agy's `agy models`, and each API's models endpoint. Listing bills nothing. The other CLIs
  * (Claude Code, Copilot, Codex) have no command that lists models, so they have no lister.
  */
+import { createHash } from "node:crypto";
 import { childEnv } from "./adapters/cli.ts";
 import { claudeCredential } from "./claude-auth.ts";
 import { EFFORT_SLOT } from "./effort.ts";
 import { isLocalBackend } from "./local-servers.ts";
+import { redactKeys, secretsIn } from "./redact.ts";
 import { runCli } from "./run-cli.ts";
 import type { RunCli } from "./run-cli.ts";
 import { EFFORTS } from "./types.ts";
@@ -292,16 +294,36 @@ export interface ModelListsOptions {
 
 interface Entry extends ModelList {
   attemptedAt: number;
+  /** When a refresh last asked for this list, even if it reused the one it had. */
+  usedAt: number;
   pending: Promise<void> | null;
 }
 
+/** How long a person's list is kept after the last refresh that asked for it. */
+const PERSON_KEEP_MS = 24 * 60 * 60_000;
+
+/** Whether forUser bound this backend to one person's key or login. */
+const isPersonal = (backend: Backend) =>
+  backend.apiKey !== undefined || backend.login !== undefined;
+
+/** Names a person's cached list by account and their key or login, without keeping either. */
+const personKey = (backend: Backend) =>
+  createHash("sha256")
+    .update(JSON.stringify([backend.account, backend.apiKey?.trim(), backend.login]))
+    .digest("hex");
+
 /**
  * Caches each account's model list. A list stays until a new one replaces it, so a provider
- * that can't be reached for a while leaves the last list in place rather than none.
+ * that can't be reached for a while leaves the last list in place rather than none. One
+ * instance can serve the host and many people: a person's list is kept under their own key,
+ * and dropped once no refresh has asked for it for a day.
  */
 export class ModelLists {
   private readonly listers: Record<string, ModelLister>;
+  /** The host's lists, by account id. */
   private readonly entries = new Map<string, Entry>();
+  /** People's lists, by personKey. */
+  private readonly people = new Map<string, Entry>();
   private readonly ttlMs: number;
   private readonly timeoutMs: number;
   private readonly now: () => number;
@@ -320,33 +342,55 @@ export class ModelLists {
 
   /**
    * Lists the models of each account the given backends belong to, through the first of its
-   * backends whose adapter has a lister, when the last list is stale or with force. Pass only
-   * backends that are set up. Failures are kept per account, never thrown.
+   * backends whose adapter has a lister, when the last list is stale or with force. Backends
+   * from forUser are listed with that person's key, apart from the host's. Pass only backends
+   * that are set up. Failures are kept with the list they belong to, never thrown.
    */
   async refresh(backends: Backend[], force = false): Promise<void> {
-    const byAccount = new Map<string, Backend>();
+    this.dropOldPeople(this.now());
+    const hosts = new Map<string, Backend>();
+    const people = new Map<string, Backend>();
     for (const backend of backends) {
-      if (!byAccount.has(backend.account) && this.canList(backend)) {
-        byAccount.set(backend.account, backend);
-      }
+      if (!this.canList(backend)) continue;
+      const personal = isPersonal(backend);
+      const firsts = personal ? people : hosts;
+      const key = personal ? personKey(backend) : backend.account;
+      if (!firsts.has(key)) firsts.set(key, backend);
     }
-    await Promise.all([...byAccount.values()].map((backend) => this.refreshOne(backend, force)));
+    await Promise.all([
+      ...[...hosts].map(([key, backend]) => this.refreshOne(this.entries, key, backend, force)),
+      ...[...people].map(([key, backend]) => this.refreshOne(this.people, key, backend, force)),
+    ]);
   }
 
-  private refreshOne(backend: Backend, force: boolean): Promise<void> {
+  /** Forgets people no refresh has asked for in a while, so replaced keys don't pile up. */
+  private dropOldPeople(now: number): void {
+    for (const [key, entry] of this.people) {
+      if (!entry.pending && now - entry.usedAt >= PERSON_KEEP_MS) this.people.delete(key);
+    }
+  }
+
+  private refreshOne(
+    entries: Map<string, Entry>,
+    key: string,
+    backend: Backend,
+    force: boolean,
+  ): Promise<void> {
     const lister = this.listers[backend.adapter] as ModelLister;
     const now = this.now();
-    const entry = this.entries.get(backend.account) ?? {
+    const entry = entries.get(key) ?? {
       models: null,
       checkedAt: null,
       error: null,
       attemptedAt: -Infinity,
+      usedAt: now,
       pending: null,
     };
+    entry.usedAt = now;
     if (entry.pending) return entry.pending;
     if (!force && now - entry.attemptedAt < this.ttlMs) return Promise.resolve();
     entry.attemptedAt = now;
-    this.entries.set(backend.account, entry);
+    entries.set(key, entry);
 
     // The deadline rejects on its own, so a lister that ignores the abort can't hold refresh up.
     const controller = new AbortController();
@@ -367,7 +411,8 @@ export class ModelLists {
           entry.error = null;
         },
         (error: unknown) => {
-          entry.error = error instanceof Error ? error.message : "Could not list models";
+          const message = error instanceof Error ? error.message : "Could not list models";
+          entry.error = redactKeys(message, [backend.apiKey, ...secretsIn(backend.login)]);
         },
       )
       .finally(() => {
@@ -377,8 +422,15 @@ export class ModelLists {
     return entry.pending;
   }
 
-  get(accountId: string): ModelList {
-    const entry = this.entries.get(accountId);
+  /**
+   * The last list. Pass the backend wherever a person may be running: an account id finds only
+   * the host's list, while a backend from forUser finds that person's own, or nothing.
+   */
+  get(of: string | Backend): ModelList {
+    const entry =
+      typeof of !== "string" && isPersonal(of)
+        ? this.people.get(personKey(of))
+        : this.entries.get(typeof of === "string" ? of : of.account);
     if (!entry) return { models: null, checkedAt: null, error: null };
     return { models: entry.models, checkedAt: entry.checkedAt, error: entry.error };
   }
