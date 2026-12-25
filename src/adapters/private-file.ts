@@ -1,8 +1,11 @@
+import { randomUUID } from "node:crypto";
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   rmSync,
   rmdirSync,
   writeFileSync,
@@ -135,4 +138,37 @@ export function privateFolder(name: string): string {
   // Such as a drive without file modes. Just made and empty, so it is safe to remove.
   rmdirSync(made);
   throw new BackendError("unavailable", `Folders in ${os.tmpdir()} can't be kept private`);
+}
+
+/**
+ * A privateFolder that is also an empty git repository, for a CLI that looks for instructions as
+ * far up as the repository root. It holds only what git needs to call it one: an empty .git is
+ * passed over. Anything missing is put back, since temp cleaners delete old files one by one.
+ */
+export function privateRepository(name: string): string {
+  const folder = privateFolder(name);
+  const git = path.join(folder, ".git");
+  const head = path.join(git, "HEAD");
+  try {
+    for (const part of ["objects", "refs"]) mkdirSync(path.join(git, part), { recursive: true });
+    if (!existsSync(head)) {
+      // Moved into place whole, so a run starting now never finds it half written.
+      const draft = `${head}.${randomUUID()}`;
+      writeFileSync(draft, "ref: refs/heads/main\n");
+      try {
+        renameSync(draft, head);
+      } catch (error) {
+        rmSync(draft, { force: true });
+        // On Windows it can fail because another run has just put its own there.
+        if (!existsSync(head)) throw error;
+      }
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    throw new BackendError(
+      "unavailable",
+      `Could not set up a private folder in ${os.tmpdir()}${code ? ` (${code})` : ""}`,
+    );
+  }
+  return folder;
 }

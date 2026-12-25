@@ -10,7 +10,12 @@ import { keysInUse, redactKeys, secretsIn } from "../redact.ts";
 import { withoutSecrets } from "../secret-env.ts";
 import { prepareMcp } from "./cli-mcp.ts";
 import type { McpInvocation, PreparedMcp } from "./cli-mcp.ts";
-import { privateFolder, privateFolders, writePrivateJson } from "./private-file.ts";
+import {
+  privateFolder,
+  privateFolders,
+  privateRepository,
+  writePrivateJson,
+} from "./private-file.ts";
 import { TREE_OPTIONS, processTree } from "./process-tree.ts";
 import type { PrivateFile } from "./private-file.ts";
 import { AgentStream, parseCopilotUsage, usageSince } from "./agent-stream.ts";
@@ -210,8 +215,8 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * comes in parts. Copilot writes its usage to `usageFile`.
  * `env` is added to the CLI's environment.
  *
- * Chats of Claude Code, Codex and Copilot read no instructions files from the folders above the
- * sandbox. Antigravity has no setting for that: it looks as far up as the nearest repository root.
+ * Chats read no instructions files from the folders above the sandbox. Antigravity has no setting
+ * for that, so its chats run in a sandbox of their own that is a repository (see chatDir).
  *
  * `unattended` is for an agent run no one reads, such as an automated build. Claude Code then
  * uses its default output style rather than one the user wrote for chat, loads MCP servers only
@@ -440,6 +445,15 @@ function sandboxDir(): string {
   return privateFolder("sandbox");
 }
 
+/**
+ * The folder a CLI's chats run in. Antigravity reads AGENTS.md, GEMINI.md and .agents/rules from
+ * every folder up to the repository root, and other users can write to a shared temp folder, so its
+ * own is a repository, where that search ends. The other CLIs treat a repository differently.
+ */
+function chatDir(backend: Backend): string {
+  return backend.adapter === "agy" ? privateRepository("agy-sandbox") : sandboxDir();
+}
+
 /** A new file for one of a prompt's images, in the sandbox folder. */
 function imageFilePath(image: Attachment): string {
   return path.join(sandboxDir(), `${randomUUID()}.${CODEX_IMAGES[image.mime]}`);
@@ -651,7 +665,7 @@ export function createCliAdapter(
     ];
     const failed = (output: string, code: number | null) =>
       classifyFailure(redactKeys(output, keys), command, code);
-    const cwd = input.folder || sandboxDir();
+    const cwd = input.folder || chatDir(backend);
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(command, args, { cwd, env: childVariables, ...TREE_OPTIONS });
