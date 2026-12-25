@@ -1241,6 +1241,40 @@ test("OpenAI-compatible adapter adds extraBody without overriding core fields", 
   assert.equal(body?.stream, true);
 });
 
+test("OpenAI gets the output limit as max_completion_tokens, and other hosts as max_tokens", async () => {
+  process.env.TEST_KEY = "key";
+  const bodies = recordBodies(() => sseResponse(["[DONE]"]));
+  // Extras can neither replace the limit nor add the other field, which OpenAI refuses.
+  const extraBody = { max_tokens: 1, max_completion_tokens: 2 };
+  const limits = async (baseUrl: string, overrides: Partial<Backend>, maxOutputTokens?: number) => {
+    const backend = makeBackend({ id: "o", baseUrl, apiKeyEnv: "TEST_KEY", ...overrides });
+    await drain(openaiAdapter, backend, input({ maxOutputTokens }));
+    const { max_tokens, max_completion_tokens } = bodies.at(-1) ?? {};
+    return { max_tokens, max_completion_tokens };
+  };
+
+  for (const url of ["https://api.openai.com/v1", "https://eu.api.openai.com/v1"]) {
+    const expected = { max_tokens: undefined, max_completion_tokens: 500 };
+    assert.deepEqual(await limits(url, {}, 500), expected, url);
+    assert.deepEqual(await limits(url, { extraBody }, 500), expected, url);
+  }
+  for (const url of [
+    "https://api.deepseek.com",
+    "http://localhost:11434/v1",
+    "https://api.openai.com.example.test/v1",
+    "https://example.test/api.openai.com/v1",
+  ]) {
+    const expected = { max_tokens: 500, max_completion_tokens: undefined };
+    assert.deepEqual(await limits(url, {}, 500), expected, url);
+    assert.equal((await limits(url, { extraBody }, 500)).max_tokens, 500, url);
+  }
+
+  // With no limit asked for, none is added and the extras are left as they are.
+  const none = { max_tokens: undefined, max_completion_tokens: undefined };
+  assert.deepEqual(await limits("https://api.openai.com/v1", {}), none);
+  assert.deepEqual(await limits("https://api.openai.com/v1", { extraBody }), extraBody);
+});
+
 test("OpenAI-compatible adapter sends no key to a local server without one, and no redirect leaves it", async () => {
   const sent: RequestInit[] = [];
   globalThis.fetch = (async (_url: string, init: RequestInit) => {

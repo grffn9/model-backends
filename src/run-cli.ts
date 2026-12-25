@@ -1,4 +1,5 @@
 import { spawn as crossSpawn } from "cross-spawn";
+import { redactKeys, secretsIn } from "./redact.ts";
 
 /** Runs a command in the given environment and resolves to its output; rejects if it fails. */
 export type RunCli = (
@@ -10,10 +11,12 @@ export type RunCli = (
 
 /**
  * Runs a CLI's own subcommand, such as `agy models`, in the environment it is given, which the
- * caller has already stripped of keys.
+ * caller has already stripped of keys. Any secret left in it is removed from the errors.
  */
 export const runCli: RunCli = (command, args, signal, env) =>
   new Promise((resolve, reject) => {
+    const secrets = secretsIn(env);
+    const fail = (message: string) => reject(new Error(redactKeys(message, secrets)));
     const child = crossSpawn(command, args, {
       env,
       signal,
@@ -22,14 +25,16 @@ export const runCli: RunCli = (command, args, signal, env) =>
     });
     let out = "";
     let err = "";
-    child.stdout?.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
-    child.stderr?.on("data", (chunk: Buffer) => (err += chunk.toString("utf8")));
-    child.on("error", (error) => reject(new Error(`${command} failed: ${error.message}`)));
+    // Decoded as one stream, so a character split between two chunks stays whole.
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => (err += chunk));
+    child.on("error", (error) => fail(`${command} failed: ${error.message}`));
     child.on("close", (code) => {
       if (code === 0) resolve(out);
       else {
-        const detail = err.trim().split(/\r?\n/)[0] || `exit code ${code}`;
-        reject(new Error(`${command} ${args[0]} failed: ${detail}`));
+        // Redacted before it is cut to one line, since a secret can span several.
+        const detail = redactKeys(err, secrets).trim().split(/\r?\n/)[0] || `exit code ${code}`;
+        fail(`${command} ${args[0]} failed: ${detail}`);
       }
     });
   });
