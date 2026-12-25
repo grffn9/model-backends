@@ -1,5 +1,6 @@
 import { redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
+import type { FailureKind } from "../types.ts";
 
 export function parseRetryAfter(value: string | null | undefined): number | undefined {
   if (!value) return undefined;
@@ -7,6 +8,14 @@ export function parseRetryAfter(value: string | null | undefined): number | unde
   if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
   const date = Date.parse(value);
   return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
+}
+
+/** The kind of failure an HTTP error status stands for. */
+export function kindOfStatus(status: number): FailureKind {
+  if (status === 401 || status === 403) return "auth";
+  if (status === 402 || status === 429) return "rate_limit";
+  if (status === 404 || status === 408 || status >= 500) return "unavailable";
+  return "bad_request";
 }
 
 /**
@@ -20,14 +29,12 @@ export function errorFromStatus(
   retryAfter?: string | null,
 ): BackendError {
   const message = `HTTP ${status}: ${detail.replace(/\s+/g, " ").slice(0, 300)}`;
-  if (status === 401 || status === 403) return new BackendError("auth", message);
-  if (status === 402 || status === 429) {
-    return new BackendError("rate_limit", message, parseRetryAfter(retryAfter));
-  }
-  if (status === 404 || status === 408 || status >= 500) {
-    return new BackendError("unavailable", message);
-  }
-  return new BackendError("bad_request", message);
+  const kind = kindOfStatus(status);
+  return new BackendError(
+    kind,
+    message,
+    kind === "rate_limit" ? parseRetryAfter(retryAfter) : undefined,
+  );
 }
 
 /** The error a host sends inside a stream, once its HTTP status has already said 200. */
