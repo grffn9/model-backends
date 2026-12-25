@@ -26,8 +26,9 @@ import type { SpawnFn } from "../src/adapters/cli.ts";
 import { anthropicAdapter } from "../src/adapters/anthropic.ts";
 import { geminiAdapter } from "../src/adapters/gemini.ts";
 import { errorFromStatus, parseRetryAfter, readSse } from "../src/adapters/http.ts";
+import { defaultAdapters } from "../src/adapters/index.ts";
 import { openaiAdapter } from "../src/adapters/openai.ts";
-import { BackendError } from "../src/types.ts";
+import { BackendError, BUILTIN_ADAPTERS } from "../src/types.ts";
 import type {
   Adapter,
   Backend,
@@ -1773,6 +1774,169 @@ test("Claude adapter refuses to run with no key and no sign-in", async () => {
       error.kind === "auth" && error.message === 'Set TEST_KEY or run "ant auth login"',
   );
   assert.equal(seen.length, 0);
+});
+
+test("Claude adapter sends each attachment type with the last message only, in order", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const bodies: Record<string, unknown>[] = [];
+  fakeClaudeApi(200, bodies);
+  const earlier = [
+    { role: "user" as const, content: "hi" },
+    { role: "assistant" as const, content: "hello" },
+  ];
+  const messages = [...earlier, { role: "user" as const, content: "Compare these" }];
+  const gif = { name: "a.gif", mime: "image/gif", data: "R0lG" };
+  const webp = { name: "a.webp", mime: "image/webp", data: "UklG" };
+  const pdf = { name: "a.pdf", mime: "application/pdf", data: "JVBERg==" };
+  const data = Buffer.from("naïve, 1").toString("base64");
+  const csv = { name: "a.csv", mime: "text/csv", data };
+  const attachments = [PNG, pdf, JPG, csv, gif, webp];
+  await drain(anthropicAdapter, claudeBackend, input({ messages, attachments }));
+  const source = (file: typeof PNG) => ({
+    type: "base64",
+    media_type: file.mime,
+    data: file.data,
+  });
+  assert.deepEqual(bodies[0]?.messages, [
+    ...earlier,
+    {
+      role: "user",
+      content: [
+        { type: "image", source: source(PNG) },
+        { type: "document", title: "a.pdf", source: source(pdf) },
+        { type: "image", source: source(JPG) },
+        { type: "text", text: "File a.csv:\nnaïve, 1" },
+        { type: "image", source: source(gif) },
+        { type: "image", source: source(webp) },
+        { type: "text", text: "Compare these" },
+      ],
+    },
+  ]);
+});
+
+test("Claude adapter makes no request with an attachment it can't send", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const seen = fakeClaudeApi();
+  for (const mime of ["image/heic", "application/zip"]) {
+    const file = { name: "a", mime, data: "AA==" };
+    await assert.rejects(
+      drain(anthropicAdapter, claudeBackend, input({ attachments: [PNG, file] })),
+      { name: "BackendError", kind: "unavailable", message: `Claude cannot read ${mime} files` },
+    );
+  }
+  assert.equal(seen.length, 0);
+});
+
+test("Claude adapter makes no request at an effort Claude doesn't take", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const seen = fakeClaudeApi();
+  for (const effort of ["none", "minimal"] as const) {
+    await assert.rejects(drain(anthropicAdapter, claudeBackend, input({ effort })), {
+      name: "BackendError",
+      kind: "bad_request",
+      message: `Claude does not accept ${effort} effort`,
+    });
+  }
+  assert.equal(seen.length, 0);
+});
+
+/** Stands in for a Claude API that refuses every request, and tells the SDK not to try again. */
+function failingClaudeApi(status: number, type: string, headers: Record<string, string> = {}) {
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ type: "error", error: { type, message: "No luck" } }), {
+      status,
+      headers: { "content-type": "application/json", "x-should-retry": "false", ...headers },
+    })) as unknown as typeof fetch;
+}
+
+// https://platform.claude.com/docs/en/api/errors#http-errors
+for (const [status, type, kind] of [
+  [400, "invalid_request_error", "bad_request"],
+  [401, "authentication_error", "auth"],
+  [403, "permission_error", "auth"],
+  [404, "not_found_error", "unavailable"],
+  [429, "rate_limit_error", "rate_limit"],
+  [500, "api_error", "unavailable"],
+  [504, "timeout_error", "unavailable"],
+  [529, "overloaded_error", "unavailable"],
+] as const) {
+  test(`a Claude API ${status} fails as ${kind}, with Claude's message`, async () => {
+    process.env.TEST_KEY = "sk-test";
+    failingClaudeApi(status, type);
+    await assert.rejects(drain(anthropicAdapter, claudeBackend), (error: BackendError) => {
+      assert.ok(error instanceof BackendError);
+      assert.equal(error.kind, kind);
+      assert.match(error.message, new RegExp(`^${status} No luck`));
+      assert.equal(error.retryAfterMs, undefined);
+      return true;
+    });
+  });
+}
+
+test("a Claude 429 carries its retry-after", async () => {
+  process.env.TEST_KEY = "sk-test";
+  failingClaudeApi(429, "rate_limit_error", { "retry-after": "30" });
+  await assert.rejects(drain(anthropicAdapter, claudeBackend), {
+    kind: "rate_limit",
+    retryAfterMs: 30_000,
+  });
+});
+
+test("a Claude API that can't be reached fails as unavailable", async () => {
+  process.env.TEST_KEY = "sk-test";
+  globalThis.fetch = (async () => {
+    throw new TypeError("fetch failed");
+  }) as typeof fetch;
+  await assert.rejects(drain(anthropicAdapter, claudeBackend), {
+    name: "BackendError",
+    kind: "unavailable",
+  });
+});
+
+test("a Claude sign-in that has expired and can't be refreshed asks for a fresh ant login", async () => {
+  const dir = antFolder();
+  process.env.ANTHROPIC_CONFIG_DIR = dir;
+  delete process.env.ANTHROPIC_PROFILE;
+  const file = path.join(dir, "credentials", "default.json");
+  const credentials = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...credentials, expires_at: 1 }));
+  const seen = fakeClaudeApi();
+  await assert.rejects(
+    drain(anthropicAdapter, claudeBackend),
+    (error: BackendError) => error.kind === "auth" && /ant auth login/.test(error.message),
+  );
+  assert.equal(seen.length, 0);
+});
+
+test("defaultAdapters has every built-in adapter under its own name", async () => {
+  const adapters = defaultAdapters();
+  assert.deepEqual(Object.keys(adapters).sort(), [...BUILTIN_ADAPTERS].sort());
+  assert.equal(adapters.anthropic, anthropicAdapter);
+  assert.equal(adapters.gemini, geminiAdapter);
+  assert.equal(adapters.openai, openaiAdapter);
+  // Only the CLI adapter names the CLI that can't take a file, and it starts none to say so.
+  const zip = { name: "a.zip", mime: "application/zip", data: "AA==" };
+  for (const adapter of ["copilot", "agy", "claude-cli", "codex"] as const) {
+    const backend = makeBackend({ id: "c", label: "The CLI", adapter });
+    await assert.rejects(drain(adapters[adapter], backend, input({ attachments: [zip] })), {
+      name: "BackendError",
+      kind: "unavailable",
+      message: /cannot read application\/zip/,
+    });
+  }
+});
+
+test("defaultAdapters takes an app's own adapter, to add or to replace one", () => {
+  const own: Adapter = async function* () {
+    yield { type: "text", text: "own" };
+  };
+  const adapters = defaultAdapters({ mine: own, openai: own });
+  assert.equal(adapters.mine, own);
+  assert.equal(adapters.openai, own);
+  assert.equal(adapters.gemini, geminiAdapter);
+  assert.deepEqual(Object.keys(adapters).sort(), [...BUILTIN_ADAPTERS, "mine"].sort());
+  // The built-in one is still there for the next caller.
+  assert.equal(defaultAdapters().openai, openaiAdapter);
 });
 
 test("custom instructions go to OpenAI-compatible APIs as a system message", async () => {
