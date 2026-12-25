@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import Anthropic from "@anthropic-ai/sdk";
 import type { Logger, Middleware } from "@anthropic-ai/sdk/client";
 import { WorkloadIdentityError } from "@anthropic-ai/sdk/lib/credentials/types";
@@ -152,11 +153,17 @@ function toBackendError(error: unknown): BackendError {
   return new BackendError("unavailable", error instanceof Error ? error.message : "Claude failed");
 }
 
-/** The console without the keys, for the SDK, which logs a stream event it can't parse whole. */
+/**
+ * The console without the keys, for the SDK, which logs a stream event it can't parse whole. With
+ * ANTHROPIC_LOG=debug it also logs replies and their headers, as objects.
+ */
 function consoleWithout(keys: (string | undefined)[]): Logger {
   const clean = (arg: unknown): unknown => {
-    if (Array.isArray(arg)) return arg.map(clean);
-    return typeof arg === "string" ? redactKeys(arg, keys) : arg;
+    if (typeof arg === "string") return redactKeys(arg, keys);
+    // As the console would print it, but uncut, since a key cut in half isn't found.
+    const printed = inspect(arg, { maxStringLength: Infinity });
+    const cleaned = redactKeys(printed, keys);
+    return cleaned === printed ? arg : cleaned;
   };
   const at =
     (level: keyof Logger) =>

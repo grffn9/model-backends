@@ -61,6 +61,14 @@ test("a secret of several lines is removed before the error is cut to its first 
   assert.equal(message, `${process.execPath} -e failed: bad [key] key`);
 });
 
+test("a secret with a colour code inside it is removed from the error", async () => {
+  const script =
+    "const t = process.env.MY_TOKEN; process.exitCode = 1;" +
+    "console.error('bad ' + t.slice(0, 5) + '\\x1b[31m' + t.slice(5))";
+  const message = await messageOf(runScript(script, { MY_TOKEN: "tok-made-up-123" }));
+  assert.equal(message, `${process.execPath} -e failed: bad [key]`);
+});
+
 test("a missing command rejects, without a secret its name holds", async () => {
   const run = runCli("no-such-cli-tok-made-up-123", ["models"], signal, {
     ...base,

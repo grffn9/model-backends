@@ -3,6 +3,8 @@
  * plus the final answer. Each CLI has its own format; samples are in test/fixtures/agent-stream.
  */
 import path from "node:path";
+import { typedSecrets } from "../mcp-secrets.ts";
+import { redactKeys } from "../redact.ts";
 import type { AdapterName, SessionEvent, StepEvent as Step, TokenUsage } from "../types.ts";
 
 /**
@@ -13,6 +15,7 @@ export type StreamEvent = Step | SessionEvent | { type: "text"; text: string };
 
 /** What one line of a CLI's output means. */
 type Parsed =
+  /** The summary isn't cut to its length yet, since a key cut in half can't be found. */
   | { type: "tool"; tool: string; summary: string }
   | { type: "message"; text: string }
   /** A part of what the agent is saying in a step; the step's whole message follows. */
@@ -252,47 +255,62 @@ function patchFiles(patch: string): { verb: string; file: string }[] {
   }));
 }
 
+/** How much of a command is searched for secrets, far more than a step shows. */
+const TYPED_LIMIT = 4000;
+
+/** A command or address without the secrets an agent typed into it. */
+function withoutTyped(text: string): string {
+  const start = text.slice(0, TYPED_LIMIT);
+  return redactKeys(start, typedSecrets(start));
+}
+
 /** A short line for one tool call, such as "Edited src/login.ts" or "Ran `npm test`". */
 export function describeTool(name: string, rawArgs: unknown, folder?: string): string {
+  return oneLine(summaryOf(name, rawArgs, folder), SUMMARY_LENGTH);
+}
+
+/** What describeTool says, before it is cut to one short line. */
+function summaryOf(name: string, rawArgs: unknown, folder?: string): string {
   const args: Args = isObject(rawArgs) ? rawArgs : {};
   const file = shortPath(pick(args, PATH_KEYS), folder);
   const command = pick(args, COMMAND_KEYS);
   const pattern = pick(args, PATTERN_KEYS);
-  const url = pick(args, URL_KEYS);
-  const line = (text: string) => oneLine(text, SUMMARY_LENGTH);
+  const url = withoutTyped(pick(args, URL_KEYS));
 
   if (typeof rawArgs === "string" && /apply_patch/i.test(name)) {
     const files = patchFiles(rawArgs);
     if (files.length) {
-      return line(files.map(({ verb, file: f }) => `${verb} ${shortPath(f, folder)}`).join(", "));
+      return files.map(({ verb, file: f }) => `${verb} ${shortPath(f, folder)}`).join(", ");
     }
   }
-  if (COMMAND_TOOLS.test(name) && command) return line(`Ran \`${unwrapShell(command)}\``);
-  if (WRITE_TOOLS.test(name) && file) return line(`Wrote ${file}`);
-  if (EDIT_TOOLS.test(name) && file) return line(`Edited ${file}`);
-  if (READ_TOOLS.test(name) && file) return line(`Read ${file}`);
-  if (SEARCH_TOOLS.test(name)) {
-    if (pattern) return line(`Searched for \`${pattern}\``);
-    if (file) return line(`Listed ${file}`);
+  if (COMMAND_TOOLS.test(name) && command) {
+    return `Ran \`${withoutTyped(unwrapShell(command))}\``;
   }
-  if (FETCH_TOOLS.test(name) && url) return line(`Fetched ${url}`);
-  if (WEB_SEARCH_TOOLS.test(name) && pattern) return line(`Searched the web for ${pattern}`);
+  if (WRITE_TOOLS.test(name) && file) return `Wrote ${file}`;
+  if (EDIT_TOOLS.test(name) && file) return `Edited ${file}`;
+  if (READ_TOOLS.test(name) && file) return `Read ${file}`;
+  if (SEARCH_TOOLS.test(name)) {
+    if (pattern) return `Searched for \`${pattern}\``;
+    if (file) return `Listed ${file}`;
+  }
+  if (FETCH_TOOLS.test(name) && url) return `Fetched ${url}`;
+  if (WEB_SEARCH_TOOLS.test(name) && pattern) return `Searched the web for ${pattern}`;
   if (PLAN_TOOLS.test(name)) return "Updated its plan";
   if (AGENT_TOOLS.test(name)) {
     const task = pick(args, ["description", "prompt"]);
-    return line(task ? `Started a subagent: ${task}` : "Started a subagent");
+    return task ? `Started a subagent: ${task}` : "Started a subagent";
   }
-  if (/intent/i.test(name) && str(args.intent)) return line(str(args.intent));
+  if (/intent/i.test(name) && str(args.intent)) return str(args.intent);
   const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
   const label = mcp ? `${mcp[1]} ${mcp[2]}` : name;
-  const detail = file || (command && `\`${command}\``) || pattern || url;
-  return line(detail ? `Used ${label}: ${detail}` : `Used ${label}`);
+  const detail = file || (command && `\`${withoutTyped(command)}\``) || pattern || url;
+  return detail ? `Used ${label}: ${detail}` : `Used ${label}`;
 }
 
 const tool = (name: string, args: unknown, folder?: string): Parsed => ({
   type: "tool",
   tool: name || "tool",
-  summary: describeTool(name, args, folder),
+  summary: summaryOf(name, args, folder),
 });
 
 /** Claude Code: `--output-format stream-json --verbose`. */
@@ -413,7 +431,7 @@ function codexParser(folder?: string): LineParser {
             {
               type: "tool",
               tool: "file_change",
-              summary: oneLine(summary || "Edited files", SUMMARY_LENGTH),
+              summary: summary || "Edited files",
             },
           ];
         }
@@ -489,7 +507,8 @@ function paragraphBreak(said: string): string {
  *
  * With `streamText`, for a chat, what the agent says is reported as text as it arrives instead,
  * each step that says something in its own paragraph, and the outcome's text is only what is left
- * to add. Antigravity is the one CLI here that prints its text in parts; the others' is whole.
+ * to add. `clean` takes the keys in use out of a step before it is cut short; the answer is left as
+ * it is. Antigravity is the one CLI here that prints its text in parts; the others' is whole.
  */
 export class AgentStream {
   private readonly parse: LineParser;
@@ -505,12 +524,19 @@ export class AgentStream {
   private fatal = false;
   private reported: TokenUsage | null = null;
   private readonly streamText: boolean;
+  private readonly clean: (text: string) => string;
 
-  constructor(adapter: AdapterName, folder?: string, streamText = false) {
+  constructor(
+    adapter: AdapterName,
+    folder?: string,
+    streamText = false,
+    clean = (text: string) => text,
+  ) {
     const make = PARSERS[adapter];
     if (!make) throw new Error(`${adapter} has no agent stream format`);
     this.parse = make(folder);
     this.streamText = streamText;
+    this.clean = clean;
   }
 
   /** Steps to show now, and text when it is streamed, from a chunk of stdout. */
@@ -540,7 +566,11 @@ export class AgentStream {
       switch (parsed.type) {
         case "tool":
           steps.push(...this.flushHeld());
-          steps.push({ type: "step", tool: parsed.tool, summary: parsed.summary });
+          steps.push({
+            type: "step",
+            tool: parsed.tool,
+            summary: oneLine(this.clean(parsed.summary), SUMMARY_LENGTH),
+          });
           break;
         case "delta":
           if (this.streamText) steps.push(...this.say(parsed.step, parsed.text));
@@ -598,7 +628,7 @@ export class AgentStream {
 
   private flushHeld(): Step[] {
     if (this.held === null) return [];
-    const summary = oneLine(this.held, MESSAGE_LENGTH);
+    const summary = oneLine(this.clean(this.held), MESSAGE_LENGTH);
     this.held = null;
     return summary ? [{ type: "step", tool: "message", summary }] : [];
   }

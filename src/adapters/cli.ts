@@ -652,19 +652,22 @@ export function createCliAdapter(
       input.replySchema && { schema: input.replySchema, file: schemaFile },
     );
     const childVariables = { ...childEnv(backend), ...env, ...mcp.env };
-    const keys = [
+    const servers = agent ? (input.mcpServers ?? []) : [];
+    const secrets = [
       ...keysInUse(backend),
       // The host's own secrets too, such as AWS_SECRET_ACCESS_KEY, which a CLI inherits.
       ...secretsIn(childVariables),
       ...secretsIn(input.cliSettings?.claude?.env),
-      // All of a server's variables, since an error can do without a harmless one's value.
-      ...(agent ? (input.mcpServers ?? []) : []).flatMap((server) => [
-        ...Object.values(server.env ?? {}).map(String),
-        ...mcpSecrets(server),
-      ]),
+      ...servers.flatMap(mcpSecrets),
     ];
+    // All of a server's variables, since an error can do without a harmless one's value.
+    const keys = [
+      ...secrets,
+      ...servers.flatMap((server) => Object.values(server.env ?? {}).map(String)),
+    ];
+    // Colours go first, since one can start in the middle of a key.
     const failed = (output: string, code: number | null) =>
-      classifyFailure(redactKeys(output, keys), command, code);
+      classifyFailure(redactKeys(output.replace(ANSI, ""), keys), command, code);
     const cwd = input.folder || chatDir(backend);
     let child: ChildProcessWithoutNullStreams;
     try {
@@ -716,7 +719,8 @@ export function createCliAdapter(
     input.signal.addEventListener("abort", stop, { once: true });
     if (input.signal.aborted) stop();
 
-    const stream = json ? new AgentStream(backend.adapter, input.folder, !agent) : null;
+    const clean = (text: string) => redactKeys(text, secrets);
+    const stream = json ? new AgentStream(backend.adapter, input.folder, !agent, clean) : null;
     /** The session's id once it has been reported, reported only for a session that is kept. */
     let reported = sessionId;
     const events = (parsed: StreamEvent[]): OutputEvent[] =>

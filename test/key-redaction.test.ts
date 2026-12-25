@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, mock, test } from "node:test";
+import { format } from "node:util";
+import { describeTool } from "../src/adapters/agent-stream.ts";
 import { anthropicAdapter } from "../src/adapters/anthropic.ts";
 import { createCliAdapter } from "../src/adapters/cli.ts";
 import type { SpawnFn } from "../src/adapters/cli.ts";
@@ -53,6 +55,7 @@ const ENV = [
   "ANTHROPIC_PROFILE",
   "AWS_SECRET_ACCESS_KEY",
   "GH_TOKEN",
+  "ANTHROPIC_LOG",
 ] as const;
 const savedEnv = ENV.map((name) => process.env[name]);
 const folders: string[] = [];
@@ -802,6 +805,7 @@ test("folders and addresses a CLI gets are left in its errors", () => {
 const NOT_SECRET = [
   "ANTHROPIC_BASE_URL",
   "ANTHROPIC_CONFIG_DIR",
+  "ANTHROPIC_LOG",
   "ANTHROPIC_PROFILE",
   "ANTHROPIC_URL",
   "ANTHROPIC_VERSION",
@@ -890,4 +894,168 @@ test("a pause an earlier version stored with the key is shown without it", async
   assert.deepEqual(events, [
     { type: "skip", backend: "o", label: "o", reason: "Limit reached: HTTP 429: [key]" },
   ]);
+});
+
+test("a variable whose name says it is a secret is found however it is written", () => {
+  for (const name of [
+    "GITHUB_PAT",
+    "PGPASSWORD",
+    "SMTP_PASS",
+    "MYSQL_PWD",
+    "OPENAI_APIKEY",
+    "TOKEN",
+    "OPENAI_API_KEY_2",
+    "GEMINI_API_KEY3",
+  ]) {
+    const backend = makeBackend({ id: "c", env: { [name]: KEY } });
+    assert.ok(keysInUse(backend, {}).includes(KEY), name);
+  }
+  const env = {
+    PWD: "/home/someone/project",
+    OLDPWD: "/home/someone/another",
+    GIT_ASKPASS: "/usr/bin/ask-for-it",
+    PATH: "/usr/local/bin:/usr/bin",
+    AWS_ACCESS_KEY_ID: "made-up-identifier",
+    CLAUDE_CODE_CLIENT_KEY: "/home/someone/client.pem",
+    MONKEY: "a-kind-of-animal",
+  };
+  assert.deepEqual(keysInUse(makeBackend({ id: "c", env }), {}).filter(Boolean), []);
+});
+
+test("a password in an address is found in any variable, and the address stays readable", () => {
+  const clean = (value: string, text = value) =>
+    redactKeys(text, keysInUse(makeBackend({ id: "c", env: { WHATEVER: value } }), {}));
+  assert.equal(clean(`postgres://me:${WORDS}@db.test/app`), "postgres://me:[key]@db.test/app");
+  assert.equal(clean(`http://me:${WORDS}@proxy.test:8080`, `407 for ${WORDS}`), "407 for [key]");
+  assert.equal(clean(`https://${TOKEN}@github.com/a/b`), "https://[key]@github.com/a/b");
+  for (const plain of [
+    "https://example.test/api/v1",
+    "postgresql://postgres:postgres@localhost:5432/app",
+    "http://localhost:8080,https://someone.example.test",
+  ]) {
+    assert.equal(clean(plain), plain);
+  }
+});
+
+test("each value in ANTHROPIC_CUSTOM_HEADERS is found, from the backend and the host", () => {
+  const headers = `X-Gateway-Auth: Bearer ${KEY}\nanthropic-beta: some-feature-2026\nX-Mine: ${WORDS}`;
+  const env = { ANTHROPIC_CUSTOM_HEADERS: headers };
+  for (const keys of [
+    keysInUse(makeBackend({ id: "c", env }), {}),
+    keysInUse(makeBackend({ id: "c" }), env),
+  ]) {
+    assert.equal(
+      redactKeys(`${KEY} and ${WORDS} with some-feature-2026`, keys),
+      "[key] and [key] with some-feature-2026",
+    );
+  }
+});
+
+test("a key with a colour code inside it is removed from a CLI's error", async () => {
+  const split = `${KEY.slice(0, 20)}\\x1b[31m${KEY.slice(20)}`;
+  const printing = ((_command, _args, options) =>
+    spawn(
+      process.execPath,
+      ["-e", `console.error("429 rate limit for ${split}"); process.exit(1)`],
+      options,
+    )) as SpawnFn;
+  const backend = makeBackend({ id: "c", adapter: "claude-cli", env: { NOTES_TOKEN: KEY } });
+  // The adapter's own error, before runWithFallback looks for keys again.
+  const error = await failure(createCliAdapter(printing), backend);
+  assertNoKey(error.message, "the error");
+  assert.match(error.message, /429 rate limit for \[key\]/);
+});
+
+test("a key in use is left out of an agent's steps, also where a step is cut short", async () => {
+  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-key-"));
+  folders.push(folder);
+  const lines = [100, 130, 150].flatMap((padding) => [
+    { type: "text", text: `${"x".repeat(padding + 40)} ${KEY}` },
+    { type: "tool_use", name: "Bash", input: { command: `${"x".repeat(padding)} ${KEY}` } },
+  ]);
+  const output = [
+    ...lines.map((block) => ({ type: "assistant", message: { content: [block] } })),
+    { type: "result", subtype: "success", result: "Done" },
+  ];
+  const printing = ((_command, _args, options) =>
+    spawn(
+      process.execPath,
+      ["-e", `for (const line of ${JSON.stringify(output)}) console.log(JSON.stringify(line))`],
+      options,
+    )) as SpawnFn;
+  const backend = makeBackend({ id: "c", adapter: "claude-cli", env: { NOTES_TOKEN: KEY } });
+  const events = [];
+  for await (const event of createCliAdapter(printing)(backend, {
+    messages: [{ role: "user", content: "hi" }],
+    attachments: [],
+    signal: new AbortController().signal,
+    folder,
+  })) {
+    events.push(event);
+  }
+  assert.equal(events.filter((event) => event.type === "step").length, 6);
+  assertNoKey(JSON.stringify(events), "a step");
+});
+
+test("a secret typed into a command is left out of the step, and the rest stays readable", () => {
+  const ran = (command: string) => describeTool("Bash", { command });
+  for (const [command = "", shown] of [
+    [`export OPENAI_API_KEY=${KEY} && npm test`, "export OPENAI_API_KEY=[key] && npm test"],
+    [`$env:NOTES_PAT="${WORDS}"; npm test`, '$env:NOTES_PAT="[key]"; npm test'],
+    [`notes --token ${WORDS} --all`, "notes --token [key] --all"],
+    ["notes --password letmeinplease", "notes --password [key]"],
+    [`curl -H "Authorization: Bearer ${KEY}" a.test`, 'curl -H "Authorization: [key]" a.test'],
+    [`curl -u me:${WORDS} https://a.test`, "curl -u me:[key] https://a.test"],
+    [`git clone https://me:${WORDS}@a.test/b`, "git clone https://me:[key]@a.test/b"],
+    ["echo sk-ant-api03-made-up-made-up-made-up | notes", "echo [key] | notes"],
+  ]) {
+    assert.equal(ran(command), `Ran \`${shown}\``);
+  }
+  // Cut short only once the key is gone.
+  for (const padding of [100, 130, 150]) {
+    assertNoKey(ran(`${"x".repeat(padding)}; TOKEN=${KEY} notes`), "the step");
+  }
+  assert.equal(
+    describeTool("WebFetch", { url: `https://a.test/?api_key=${KEY}` }),
+    "Fetched https://a.test/?api_key=[key]",
+  );
+  for (const command of [
+    "mkdir -p src/components/buttons",
+    "git show 7261d2d044db3da67f24efe04412e772ba826fe2",
+    "git push -u origin claude/redaction-leftovers",
+    'git commit -m "Fix token: handling of old ones"',
+    'curl -H "Authorization: Bearer $NOTES_TOKEN" https://a.test',
+    'NOTES_TOKEN="$(cat token.txt)" npm test',
+    "docker run -u 1000:1000 -p 127.0.0.1:8080:8080 notes",
+    "pip install sk-learn-contrib-something-long",
+  ]) {
+    assert.equal(ran(command), `Ran \`${command}\``);
+  }
+});
+
+test("the Claude SDK's debug log holds no key, also in a reply it logs as an object", async () => {
+  process.env.TEST_KEY = KEY;
+  process.env.ANTHROPIC_LOG = "debug";
+  let log = "";
+  for (const level of ["error", "warn", "info", "debug", "log"] as const) {
+    mock.method(console, level, (...args: unknown[]) => void (log += `${format(...args)}\n`));
+  }
+  const backend = makeBackend({
+    id: "a",
+    adapter: "anthropic",
+    model: "claude-haiku-5-5",
+    apiKeyEnv: "TEST_KEY",
+  });
+  // Long enough that the console would cut it in the middle of a key.
+  for (const padding of [0, 9_970]) {
+    globalThis.fetch = (async () =>
+      new Response(refusal(`${"x".repeat(padding)}${suspended(KEY)}`), {
+        status: 403,
+        headers: { "content-type": "application/json", "x-quoted": KEY },
+      })) as unknown as typeof fetch;
+    await failure(anthropicAdapter, backend);
+  }
+  assert.match(log, /response error/);
+  assert.match(log, /\[key\]/);
+  assertNoKey(log, "the console");
 });
