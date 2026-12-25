@@ -1,4 +1,5 @@
 import { GITHUB_TOKEN_ENVS } from "./github-device.ts";
+import { addressSecrets, headerSecrets } from "./mcp-secrets.ts";
 import { BackendError } from "./types.ts";
 import type { Backend } from "./types.ts";
 
@@ -13,6 +14,7 @@ const SHORTEST_KEY = 8;
 const SIGN_IN_ENVS: readonly string[] = [
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_CUSTOM_HEADERS",
   "AWS_BEARER_TOKEN_BEDROCK",
   "CLAUDE_CODE_OAUTH_TOKEN",
   "CODEX_ACCESS_TOKEN",
@@ -22,19 +24,32 @@ const SIGN_IN_ENVS: readonly string[] = [
 /**
  * A name that says its value is a secret. A CLI can be given any variable, and Codex's config can
  * name any for a provider's key, so the list above can't have them all. CLAUDE_CODE_CLIENT_KEY is
- * the path of a key file.
+ * the path of a key file, PWD the working folder and GIT_ASKPASS a program. A number may follow, as
+ * in OPENAI_API_KEY_2.
  */
-const SECRET_NAME = /_(TOKEN|SECRET|PASSWORD|PASSPHRASE|(?<!_CLIENT_)KEY)$/i;
+const SECRET_NAME =
+  /(?:(?:^|_)(?:TOKEN|SECRET|PASSPHRASE|PASS|PAT|(?<!_CLIENT_)KEY)|PASSWORD|PASSWD|_PWD|APIKEY)(?:_?\d+)?$/i;
+/** Holds a header on each line, and a CLI may quote one header's value alone. */
+const HEADERS_NAME = /^ANTHROPIC_CUSTOM_HEADERS$/i;
 
 /** Whether a variable signs a CLI in, or its name says it is a secret. */
 export function isSecretName(name: string): boolean {
   return SIGN_IN_ENVS.includes(name.toUpperCase()) || SECRET_NAME.test(name);
 }
 
-/** The values in a set of variables that sign a CLI in, or whose names say they are secrets. */
+/**
+ * The values in a set of variables that sign a CLI in, or whose names say they are secrets, and
+ * the password in any address, as in DATABASE_URL or HTTPS_PROXY.
+ */
 export function secretsIn(variables: unknown): string[] {
   return Object.entries(variables ?? {}).flatMap(([name, value]) =>
-    typeof value === "string" && isSecretName(name) ? [value] : [],
+    typeof value !== "string"
+      ? []
+      : [
+          ...(isSecretName(name) ? [value] : []),
+          ...(HEADERS_NAME.test(name) ? headerSecrets(value) : []),
+          ...addressSecrets(value),
+        ],
   );
 }
 
@@ -47,7 +62,7 @@ export function keysInUse(backend: Backend, env: Env = process.env): (string | u
     backend.apiKey ?? (backend.apiKeyEnv ? env[backend.apiKeyEnv] : undefined),
     ...secretsIn(backend.login),
     ...secretsIn(backend.env),
-    ...SIGN_IN_ENVS.map((name) => env[name]),
+    ...secretsIn(Object.fromEntries(SIGN_IN_ENVS.map((name) => [name, env[name]]))),
   ];
 }
 

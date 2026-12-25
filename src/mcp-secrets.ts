@@ -18,7 +18,7 @@ const RUNS_COMMAND = /^(?:-l?c|\/[ck])$/i;
 /** Programs that start others. Their own -p is a port, a project, a version or a package. */
 const STARTS_OTHERS = /(?:^|[\\/])(?:bunx|docker|npx|pnpx|podman|uvx?)(?:\.(?:cmd|exe))?$/i;
 const HARMLESS_HEADER =
-  /^(?:accept|content|host|origin|referer|user-agent)|(?:environment|org(?:anization)?|project|region|toolsets?|version)$/i;
+  /^(?:accept|content|host|origin|referer|user-agent)|(?:beta|environment|org(?:anization)?|project|region|toolsets?|version)$/i;
 
 /** Only the secrets inside an address are removed, so that a text still shows where it goes. */
 const ADDRESS = /[a-z][a-z\d+.-]*:\/\/[^\s"']+/gi;
@@ -33,8 +33,8 @@ const FILE = /^[\w.-]+\.(?:[cm]?[jt]s|db|env|jar|json|pem|py|sqlite3?|toml|ya?ml
 /** A file or folder in full: a name with an ending, or at least two folders deep. */
 const PATH =
   /^(?:[a-z]:|~|\.{1,2})?[\\/](?:[\w\s.@()~-]*[\\/]){0,40}(?:[\w\s@()~-]+\.\w{1,6}|(?<=[\\/][\w\s.@()~-]+[\\/])[\w\s.@()~-]*)$/i;
-/** Where a variable's value will go, as in `Bearer ${NOTES_TOKEN}`. */
-const PLACEHOLDER = /^(?:\w+\s+)?\$(?:\{[^}]*\}|[A-Z_][A-Z\d_]*)$/;
+/** Where a value will go, as in `Bearer ${NOTES_TOKEN}`, `$env:NOTES_TOKEN` or `$(cat token.txt)`. */
+const PLACEHOLDER = /^(?:\w+\s+)?\$(?:\{[^}]*\}|\([^()]*\)|env:\w+|[A-Z_][A-Z\d_]*)$/;
 /** Ports, and a host or address with them, as in `8080:8080` and `127.0.0.1:3000`. */
 const NETWORK = /^(?:[\w.-]+:)?\d{1,5}(?:[.:]\d{1,5})*(?:\/(?:tcp|udp))?$/;
 /** What databases are first set up with: no secret, and words that other text needs. */
@@ -192,11 +192,15 @@ function secretsInArgs(command: string, args: string[]): string[] {
   });
 }
 
+/** A command's words, without the quotes around them. */
+const wordsOf = (command: string) =>
+  (command.match(/(?:[^\s"']|"[^"]*"|'[^']*')+/g) ?? []).map((word) =>
+    word.replace(/"([^"]*)"|'([^']*)'/g, "$1$2"),
+  );
+
 /** Everything that may be secret in a whole command, as in `sh -c "notes --token abc"`. */
 function secretsInCommand(command: string): string[] {
-  const words = command.match(/(?:[^\s"']|"[^"]*"|'[^']*')+/g) ?? [];
-  const unquoted = words.map((word) => word.replace(/"([^"]*)"|'([^']*)'/g, "$1$2"));
-  const [program = "", ...args] = unquoted;
+  const [program = "", ...args] = wordsOf(command);
   return [
     ...secretsWithin(command),
     ...secretsInArgs(program, args),
@@ -219,4 +223,60 @@ export function mcpSecrets({ command, args, env }: McpServer): string[] {
   return [...new Set(found)].filter(
     (secret) => secret && !DEFAULT_PASSWORD.test(secret) && !PLACEHOLDER.test(secret),
   );
+}
+
+/** The passwords in the addresses a text holds, and a token in one, such as a webhook's. */
+export function addressSecrets(text: string): string[] {
+  if (!text.includes("://")) return [];
+  return (text.match(ADDRESS) ?? [])
+    .flatMap((address) => [
+      ...secretsInAddress(address),
+      // A token can stand alone before the host, as in `https://abc@github.com`.
+      ...randomPieces(/:\/\/([^\s/?#@]*)@/.exec(address)?.[1] ?? ""),
+    ])
+    .filter((secret) => secret && !DEFAULT_PASSWORD.test(secret) && !PLACEHOLDER.test(secret));
+}
+
+/** The secrets in a text with a `Name: value` header on each line. */
+export function headerSecrets(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .flatMap((line) => secretsInValue("--header", line.trim()))
+    .filter((secret) => secret && !PLACEHOLDER.test(secret));
+}
+
+/** Tokens known by how they start: Anthropic's, OpenAI's and OpenRouter's, GitHub's and Google's. */
+const KNOWN_TOKEN =
+  /\b(?:sk-(?=[\w-]*\d)[\w-]{20,}|gh[opsur]_\w{30,}|github_pat_\w{20,}|AIza[\w-]{30,})/g;
+
+/**
+ * The secrets typed into a command an agent runs, for redactKeys. Fewer things count than in
+ * mcpSecrets, since a command is any text: `mkdir -p` takes a folder, and a commit's hash looks
+ * like a token. So a secret here follows a name that says so, or has the form of a known token.
+ */
+export function typedSecrets(command: string): string[] {
+  const words = wordsOf(command);
+  const flagged = words.flatMap((word, index) => {
+    const flag = words[index - 1] ?? "";
+    const isNamed = /^--/.test(flag) && isSecretName(flag) && !word.startsWith("-");
+    const isLabelled = (HEADER_FLAG.test(flag) || USER_FLAG.test(flag)) && /^[^\s:]+:/.test(word);
+    return isNamed || isLabelled ? secretsInValue(flag, word) : [];
+  });
+  const isWord = (text: string) => /^[a-z]+$/i.test(text);
+  const named = [...command.matchAll(PAIR)]
+    .flatMap(([, name = "", , quoted, bare = ""]) =>
+      isSecretName(name) ? [quoted ?? bare, bare.replace(/[&,].*/s, "")].flatMap(secretIn) : [],
+    )
+    // As in a commit message: "Fix token: handling of old ones".
+    .filter((secret) => !(isWord(secret) && command.includes(`: ${secret}`)));
+  const afterScheme = [...command.matchAll(AFTER_SCHEME)].flatMap(([, token = ""]) =>
+    isWord(token) ? [] : secretIn(token),
+  );
+  return [
+    ...flagged,
+    ...named,
+    ...afterScheme,
+    ...(command.match(KNOWN_TOKEN) ?? []),
+    ...addressSecrets(command),
+  ].filter((secret) => secret && !PLACEHOLDER.test(secret));
 }

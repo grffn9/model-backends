@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { spawn as crossSpawn } from "cross-spawn";
 import { redactKeys, secretsIn } from "./redact.ts";
 
@@ -32,8 +33,10 @@ export const runCli: RunCli = (command, args, signal, env) =>
     child.on("close", (code) => {
       if (code === 0) resolve(out);
       else {
-        // Redacted before it is cut to one line, since a secret can span several.
-        const detail = redactKeys(err, secrets).trim().split(/\r?\n/)[0] || `exit code ${code}`;
+        // Redacted before it is cut to one line, since a secret can span several, and after its
+        // colours are gone, since one can start in the middle of a secret.
+        const text = redactKeys(stripVTControlCharacters(err), secrets);
+        const detail = text.trim().split(/\r?\n/)[0] || `exit code ${code}`;
         fail(`${command} ${args[0]} failed: ${detail}`);
       }
     });
