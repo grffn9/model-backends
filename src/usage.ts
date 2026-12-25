@@ -255,6 +255,7 @@ export class UsageLedger {
       );
   }
 
+  /** Pauses an account, replacing any pause it has. */
   setCooldown(account: string, until: number, reason: string): void {
     this.db
       .prepare(
@@ -264,16 +265,41 @@ export class UsageLedger {
       .run(account, until, reason);
   }
 
+  /** Pauses an account unless it is already paused for at least as long. */
+  extendCooldown(account: string, until: number, reason: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO cooldowns (account, until, reason) VALUES (?, ?, ?)
+         ON CONFLICT (account) DO UPDATE SET until = excluded.until, reason = excluded.reason
+         WHERE excluded.until > cooldowns.until`,
+      )
+      .run(account, until, reason);
+  }
+
   clearCooldown(account: string): void {
     this.db.prepare("DELETE FROM cooldowns WHERE account = ?").run(account);
   }
 
-  /** Pauses one backend's model, for providers that keep a separate quota per model. */
+  /**
+   * Pauses one backend's model, for providers that keep a separate quota per model. Replaces any
+   * pause it has.
+   */
   setModelCooldown(backend: string, until: number, reason: string): void {
     this.db
       .prepare(
         `INSERT INTO model_cooldowns (backend, until, reason) VALUES (?, ?, ?)
          ON CONFLICT (backend) DO UPDATE SET until = excluded.until, reason = excluded.reason`,
+      )
+      .run(backend, until, reason);
+  }
+
+  /** Pauses one backend's model unless it is already paused for at least as long. */
+  extendModelCooldown(backend: string, until: number, reason: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO model_cooldowns (backend, until, reason) VALUES (?, ?, ?)
+         ON CONFLICT (backend) DO UPDATE SET until = excluded.until, reason = excluded.reason
+         WHERE excluded.until > model_cooldowns.until`,
       )
       .run(backend, until, reason);
   }
