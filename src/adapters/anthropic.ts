@@ -32,7 +32,11 @@ const BILLED_REFUSALS: ReadonlySet<string> = new Set([
 
 type Counts = Pick<
   Anthropic.Beta.BetaUsage,
-  "input_tokens" | "cache_read_input_tokens" | "cache_creation_input_tokens" | "output_tokens"
+  | "input_tokens"
+  | "cache_read_input_tokens"
+  | "cache_creation_input_tokens"
+  | "output_tokens"
+  | "output_tokens_details"
 >;
 
 /** Merges a message_delta's counts, which are running totals, leaving out any it doesn't have. */
@@ -44,23 +48,27 @@ function addCounts(counts: Counts | null, delta: Anthropic.Beta.BetaMessageDelta
     cache_creation_input_tokens:
       delta.cache_creation_input_tokens ?? counts?.cache_creation_input_tokens ?? null,
     output_tokens: delta.output_tokens,
+    output_tokens_details: delta.output_tokens_details ?? counts?.output_tokens_details ?? null,
   };
 }
 
 /**
  * The counts so far. input_tokens leaves out the cache reads and writes, so they are added to it.
- * A cache count Claude left out stays unset: unknown, not none.
+ * Thinking is already part of output_tokens. A detail Claude left out stays unset: unknown, not none.
  * https://platform.claude.com/docs/en/build-with-claude/prompt-caching#tracking-cache-performance
+ * https://platform.claude.com/docs/en/build-with-claude/thinking/pricing#how-usage-is-counted
  */
 function usageEvent(counts: Counts): OutputEvent {
   const cached = counts.cache_read_input_tokens;
   const written = counts.cache_creation_input_tokens;
+  const thinking = counts.output_tokens_details?.thinking_tokens;
   return {
     type: "usage",
     inputTokens: counts.input_tokens + (cached ?? 0) + (written ?? 0),
     outputTokens: counts.output_tokens,
     ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
     ...(typeof written === "number" ? { cacheWriteTokens: written } : {}),
+    ...(typeof thinking === "number" ? { reasoningTokens: thinking } : {}),
   };
 }
 

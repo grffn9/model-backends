@@ -1149,6 +1149,35 @@ test("OpenAI-compatible usage has the cached input its host reports, out of the 
   }
 });
 
+test("OpenAI-compatible usage has the reasoning its host reports, counted once in the output", async () => {
+  process.env.TEST_KEY = "key";
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const usageFor = async (completion: number, total: number | undefined, details: unknown) => {
+    const usage = {
+      prompt_tokens: 32,
+      completion_tokens: completion,
+      total_tokens: total,
+      completion_tokens_details: details,
+    };
+    recordBodies(() => sseResponse([JSON.stringify({ choices: [], usage }), "[DONE]"]));
+    return usageOf(await drain(openaiAdapter, backend));
+  };
+  const counts = { type: "usage", inputTokens: 32, outputTokens: 119 };
+  const withReasoning = [{ ...counts, reasoningTokens: 110 }];
+  // completion_tokens includes reasoning, so it is never added to it.
+  assert.deepEqual(await usageFor(119, 151, { reasoning_tokens: 110 }), withReasoning);
+  assert.deepEqual(await usageFor(119, undefined, { reasoning_tokens: 110 }), withReasoning);
+  // xAI leaves it out of completion_tokens, which its total shows.
+  assert.deepEqual(await usageFor(9, 151, { reasoning_tokens: 110 }), withReasoning);
+  // A reported 0 is a count, while a missing one is unknown.
+  assert.deepEqual(await usageFor(119, 151, { reasoning_tokens: 0 }), [
+    { ...counts, reasoningTokens: 0 },
+  ]);
+  for (const none of [undefined, null, {}, { reasoning_tokens: null }]) {
+    assert.deepEqual(await usageFor(119, 151, none), [counts]);
+  }
+});
+
 test("OpenAI-compatible adapter sends reasoning_effort only when there is one", async () => {
   process.env.TEST_KEY = "key";
   const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
@@ -1370,7 +1399,9 @@ test("Gemini adapter sends attachments and returns images", async () => {
   assert.equal(textOf(events), "Here");
   assert.ok(events.some((event) => event.type === "image" && event.data === "AAAA"));
   // Thinking is billed as output, which candidatesTokenCount leaves it out of.
-  assert.deepEqual(usageOf(events), [{ type: "usage", inputTokens: 4, outputTokens: 11 }]);
+  assert.deepEqual(usageOf(events), [
+    { type: "usage", inputTokens: 4, outputTokens: 11, reasoningTokens: 6 },
+  ]);
   assert.deepEqual(body?.contents[0]?.parts[0], {
     inlineData: { mimeType: "image/png", data: "BBBB" },
   });
@@ -1411,7 +1442,9 @@ test(
     });
     fakeHangingApi(`data: ${chunk}\n\n`);
     const events = await cancelAtUsage(geminiAdapter, geminiBackend);
-    assert.deepEqual(usageOf(events), [{ type: "usage", inputTokens: 4, outputTokens: 31 }]);
+    assert.deepEqual(usageOf(events), [
+      { type: "usage", inputTokens: 4, outputTokens: 31, reasoningTokens: 30 },
+    ]);
   },
 );
 
@@ -1426,8 +1459,18 @@ test("Gemini usage is a running total, kept when a chunk leaves a count out", as
   const events = await drain(geminiAdapter, geminiBackend);
   assert.equal(textOf(events), "Hello!");
   assert.deepEqual(usageOf(events), [
-    { type: "usage", inputTokens: 4, outputTokens: 30 },
-    { type: "usage", inputTokens: 4, outputTokens: 33 },
+    { type: "usage", inputTokens: 4, outputTokens: 30, reasoningTokens: 30 },
+    { type: "usage", inputTokens: 4, outputTokens: 33, reasoningTokens: 30 },
+  ]);
+});
+
+test("Gemini usage keeps a reported 0 for thinking", async () => {
+  process.env.TEST_KEY = "key";
+  const reported = { promptTokenCount: 4, candidatesTokenCount: 3, thoughtsTokenCount: 0 };
+  globalThis.fetch = (async () =>
+    sseResponse([geminiChunk("Hi", reported, "STOP")])) as unknown as typeof fetch;
+  assert.deepEqual(usageOf(await drain(geminiAdapter, geminiBackend)), [
+    { type: "usage", inputTokens: 4, outputTokens: 3, reasoningTokens: 0 },
   ]);
 });
 
@@ -1793,6 +1836,39 @@ test("Claude usage has the cache reads and writes it reports, out of the input t
     { type: "usage", inputTokens: 50, outputTokens: 5, cachedInputTokens: 0 },
   );
   assert.deepEqual(await usageFor({}), { type: "usage", inputTokens: 50, outputTokens: 5 });
+});
+
+test("Claude usage has the thinking it reports, out of the output tokens", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const usageFor = async (...details: unknown[]) => {
+    const deltas = details.map((output_tokens_details) => ({
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 505, output_tokens_details },
+    }));
+    fakeClaudeApi(
+      200,
+      [],
+      claudeSse([
+        claudeStart({ input_tokens: 64, output_tokens: 1 }),
+        ...claudeText("Hi"),
+        ...deltas,
+        { type: "message_stop" },
+      ]),
+    );
+    return usageOf(await drain(anthropicAdapter, claudeBackend)).at(-1);
+  };
+  const counts = { type: "usage", inputTokens: 64, outputTokens: 505 };
+  // output_tokens includes thinking, so it is never added to it.
+  assert.deepEqual(await usageFor({ thinking_tokens: 163 }), { ...counts, reasoningTokens: 163 });
+  // A later message_delta that leaves the count out keeps it.
+  assert.deepEqual(await usageFor({ thinking_tokens: 163 }, null), {
+    ...counts,
+    reasoningTokens: 163,
+  });
+  // A reported 0 is a count, while a missing one is unknown.
+  assert.deepEqual(await usageFor({ thinking_tokens: 0 }), { ...counts, reasoningTokens: 0 });
+  for (const none of [undefined, null, {}]) assert.deepEqual(await usageFor(none), counts);
 });
 
 test("a Claude refusal reports the tokens it is billed for", async () => {
