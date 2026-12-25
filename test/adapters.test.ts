@@ -1066,6 +1066,40 @@ test("an OpenAI-compatible content filter stop is a refusal, after the usage it 
   }
 });
 
+/** An OpenAI-compatible reply with this text and finish reason, then its usage. */
+const openaiReply = (content: string, finishReason: string) => [
+  JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] }),
+  JSON.stringify({ choices: [{ delta: {}, finish_reason: finishReason }] }),
+  '{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}',
+  "[DONE]",
+];
+
+test("an OpenAI-compatible finish reason that is a failure is unavailable, after its usage", async () => {
+  process.env.TEST_KEY = "key";
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  for (const reason of ["insufficient_system_resource", "aborted", "error"]) {
+    for (const content of ["", "Hel"]) {
+      globalThis.fetch = (async () =>
+        sseResponse(openaiReply(content, reason))) as unknown as typeof fetch;
+      const events = await drainFailing(openaiAdapter, backend, "unavailable");
+      assert.equal(textOf(events), content, reason);
+      assert.deepEqual(usageOf(events), [{ type: "usage", inputTokens: 3, outputTokens: 2 }]);
+    }
+  }
+});
+
+test("an OpenAI-compatible stop, length limit or unknown finish reason ends an answer", async () => {
+  process.env.TEST_KEY = "key";
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  for (const reason of ["stop", "length", "model_length", "tool_calls", "eos", "brand_new"]) {
+    globalThis.fetch = (async () =>
+      sseResponse(openaiReply("Hello", reason))) as unknown as typeof fetch;
+    const events = await drain(openaiAdapter, backend);
+    assert.equal(textOf(events), "Hello", reason);
+    assert.deepEqual(usageOf(events), [{ type: "usage", inputTokens: 3, outputTokens: 2 }]);
+  }
+});
+
 test("OpenAI-compatible adapter streams text and usage", async () => {
   process.env.TEST_KEY = "key";
   let sent: { url: string; auth: string | null; body: Record<string, unknown> } | undefined;
@@ -1472,34 +1506,68 @@ test("a Gemini safety stop in the first chunk reports the prompt alone", async (
   assert.deepEqual(events, [{ type: "usage", inputTokens: 4, outputTokens: 0 }]);
 });
 
-test("every Gemini finish reason that blocks an answer is a refusal", async () => {
+/** Checks that each reason ends a Gemini call as this failure, counting only the tokens billed. */
+async function assertGeminiStops(reasons: string[], kind: "refused" | "unavailable") {
   process.env.TEST_KEY = "key";
   const counts = { promptTokenCount: 4, candidatesTokenCount: 9 };
-  for (const reason of [
-    "RECITATION",
-    "LANGUAGE",
-    "BLOCKLIST",
-    "PROHIBITED_CONTENT",
-    "SPII",
-    "IMAGE_SAFETY",
-    "IMAGE_PROHIBITED_CONTENT",
-    "IMAGE_RECITATION",
-    "ESCALATION",
-    "PUP_LIMITED_DISABLED",
-  ]) {
+  for (const reason of reasons) {
     globalThis.fetch = (async () =>
       sseResponse([geminiChunk("", counts, reason)])) as unknown as typeof fetch;
     // Unlike a safety stop, one of these in the first chunk bills nothing, not even the prompt.
-    assert.deepEqual(await drainFailing(geminiAdapter, geminiBackend, "refused"), [], reason);
+    assert.deepEqual(await drainFailing(geminiAdapter, geminiBackend, kind), [], reason);
 
     globalThis.fetch = (async () =>
       sseResponse([
         geminiChunk("Hel", { promptTokenCount: 4, candidatesTokenCount: 1 }),
         geminiChunk("", counts, reason),
       ])) as unknown as typeof fetch;
-    const events = await drainFailing(geminiAdapter, geminiBackend, "refused");
+    const events = await drainFailing(geminiAdapter, geminiBackend, kind);
     const billed = { type: "usage", inputTokens: 4, outputTokens: 1 };
     assert.deepEqual(usageOf(events).at(-1), billed, reason);
+  }
+}
+
+test("every Gemini finish reason that blocks an answer is a refusal", () =>
+  assertGeminiStops(
+    [
+      "RECITATION",
+      "LANGUAGE",
+      "BLOCKLIST",
+      "PROHIBITED_CONTENT",
+      "SPII",
+      "IMAGE_SAFETY",
+      "IMAGE_PROHIBITED_CONTENT",
+      "IMAGE_RECITATION",
+      "ESCALATION",
+      "PUP_LIMITED_DISABLED",
+    ],
+    "refused",
+  ));
+
+test("every Gemini finish reason that is a failure is unavailable", () =>
+  assertGeminiStops(
+    [
+      "OTHER",
+      "MALFORMED_FUNCTION_CALL",
+      "IMAGE_OTHER",
+      "NO_IMAGE",
+      "UNEXPECTED_TOOL_CALL",
+      "TOO_MANY_TOOL_CALLS",
+      "MISSING_THOUGHT_SIGNATURE",
+      "MALFORMED_RESPONSE",
+    ],
+    "unavailable",
+  ));
+
+test("a Gemini stop, token limit or unknown finish reason ends an answer", async () => {
+  process.env.TEST_KEY = "key";
+  const counts = { promptTokenCount: 4, candidatesTokenCount: 9 };
+  for (const reason of ["STOP", "MAX_TOKENS", "CONTINUATION", "BRAND_NEW"]) {
+    globalThis.fetch = (async () =>
+      sseResponse([geminiChunk("Hello", counts, reason)])) as unknown as typeof fetch;
+    const events = await drain(geminiAdapter, geminiBackend);
+    assert.equal(textOf(events), "Hello", reason);
+    assert.deepEqual(usageOf(events), [{ type: "usage", inputTokens: 4, outputTokens: 9 }]);
   }
 });
 
