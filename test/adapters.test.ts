@@ -2027,6 +2027,91 @@ test("a Claude 429 carries its retry-after", async () => {
   });
 });
 
+/** Stands in for a Claude API that fails the first request and answers the next, counting them. */
+function onceFailingClaudeApi(first: () => Response): { requests: number } {
+  const seen = { requests: 0 };
+  globalThis.fetch = (async () => {
+    seen.requests += 1;
+    if (seen.requests === 1) return first();
+    return new Response(CLAUDE_STREAM, { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  return seen;
+}
+
+const claudeFailure = (status: number, headers: Record<string, string> = {}) =>
+  new Response('{"type":"error","error":{"type":"api_error","message":"No luck"}}', {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+
+for (const [name, status, headers, kind, retryAfterMs] of [
+  ["429 with a long retry-after", 429, { "retry-after": "3600" }, "rate_limit", 3_600_000],
+  ["429 with a short retry-after", 429, { "retry-after": "1" }, "rate_limit", 1000],
+  ["429 with no retry-after", 429, {}, "rate_limit", undefined],
+  ["429 that says to retry", 429, { "x-should-retry": "true" }, "rate_limit", undefined],
+  ["529 with a long retry-after", 529, { "retry-after": "3600" }, "unavailable", undefined],
+  ["529 with a long retry-after-ms", 529, { "retry-after-ms": "60000" }, "unavailable", undefined],
+  [
+    "503 with a retry-after date",
+    503,
+    { "retry-after": "Fri, 01 Jan 2100 00:00:00 GMT" },
+    "unavailable",
+    undefined,
+  ],
+] as const) {
+  test(`a Claude ${name} fails without a retry`, { timeout: 30_000 }, async (t) => {
+    process.env.TEST_KEY = "sk-test";
+    // The clock stands still, so a wait would never end.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const seen = onceFailingClaudeApi(() => claudeFailure(status, headers));
+    await assert.rejects(drain(anthropicAdapter, claudeBackend), (error: BackendError) => {
+      assert.equal(error.kind, kind);
+      assert.match(error.message, new RegExp(`^${status} No luck`));
+      assert.equal(error.retryAfterMs, retryAfterMs);
+      return true;
+    });
+    assert.equal(seen.requests, 1);
+  });
+}
+
+for (const [name, first] of [
+  ["529", () => claudeFailure(529)],
+  ["529 with a short retry-after", () => claudeFailure(529, { "retry-after": "1" })],
+  [
+    "dropped connection",
+    () => {
+      throw new TypeError("fetch failed");
+    },
+  ],
+] as const) {
+  test(`a Claude ${name} is retried once`, async () => {
+    process.env.TEST_KEY = "sk-test";
+    const seen = onceFailingClaudeApi(first);
+    assert.equal(textOf(await drain(anthropicAdapter, claudeBackend)), "Hi");
+    assert.equal(seen.requests, 2);
+  });
+}
+
+test(
+  "cancelling while Claude's retry waits ends the run at once",
+  { timeout: 30_000 },
+  async (t) => {
+    process.env.TEST_KEY = "sk-test";
+    const controller = new AbortController();
+    // The clock stands still, so only the abort can end the wait.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const seen = onceFailingClaudeApi(() => {
+      setImmediate(() => setImmediate(() => controller.abort()));
+      return claudeFailure(529, { "retry-after": "1" });
+    });
+    await assert.rejects(
+      drain(anthropicAdapter, claudeBackend, input({ signal: controller.signal })),
+      { name: "BackendError", kind: "cancelled" },
+    );
+    assert.equal(seen.requests, 1);
+  },
+);
+
 test("a Claude API that can't be reached fails as unavailable", async () => {
   process.env.TEST_KEY = "sk-test";
   globalThis.fetch = (async () => {

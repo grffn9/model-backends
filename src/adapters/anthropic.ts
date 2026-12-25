@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import type { Logger } from "@anthropic-ai/sdk/client";
+import type { Logger, Middleware } from "@anthropic-ai/sdk/client";
 import { WorkloadIdentityError } from "@anthropic-ai/sdk/lib/credentials/types";
 import { claudeCredential } from "../claude-auth.ts";
 import { applyEffort } from "../effort.ts";
@@ -154,6 +154,31 @@ function consoleWithout(keys: (string | undefined)[]): Logger {
   return { error: at("error"), warn: at("warn"), info: at("info"), debug: at("debug") };
 }
 
+/** The longest wait Claude can ask for before the one retry. */
+const MAX_RETRY_WAIT_MS = 2000;
+
+/**
+ * Stops the SDK from retrying a 429, or any failure that asks for a long wait. The SDK sleeps for
+ * all of `retry-after`, however long, while another backend could answer.
+ */
+const failFast: Middleware = async (request, next) => {
+  const response = await next(request);
+  if (response.ok) return response;
+  // The order the SDK reads them in.
+  const waitMs =
+    Number(response.headers.get("retry-after-ms")) ||
+    parseRetryAfter(response.headers.get("retry-after")) ||
+    0;
+  if (response.status !== 429 && waitMs <= MAX_RETRY_WAIT_MS) return response;
+  const headers = new Headers(response.headers);
+  headers.set("x-should-retry", "false");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+};
+
 export const anthropicAdapter: Adapter = async function* (backend, input) {
   const credential = claudeCredential(backend);
   if (credential.type === "none") throw new BackendError("auth", credential.reason);
@@ -169,6 +194,7 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
       ? { apiKey: credential.apiKey }
       : { profile: credential.profile, fetch: fetchAndLearnToken }),
     maxRetries: 1,
+    middleware: [failFast],
     logger: consoleWithout(keys),
   });
   const { model, effort } = applyEffort(backend, input.effort);
