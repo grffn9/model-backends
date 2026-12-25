@@ -2058,7 +2058,7 @@ for (const [name, status, headers, kind, retryAfterMs] of [
     undefined,
   ],
 ] as const) {
-  test(`a Claude ${name} fails without a retry`, async (t) => {
+  test(`a Claude ${name} fails without a retry`, { timeout: 30_000 }, async (t) => {
     process.env.TEST_KEY = "sk-test";
     // The clock stands still, so a wait would never end.
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -2091,21 +2091,25 @@ for (const [name, first] of [
   });
 }
 
-test("cancelling while Claude's retry waits ends the run at once", async (t) => {
-  process.env.TEST_KEY = "sk-test";
-  const controller = new AbortController();
-  // The clock stands still, so only the abort can end the wait.
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const seen = onceFailingClaudeApi(() => {
-    setImmediate(() => setImmediate(() => controller.abort()));
-    return claudeFailure(529, { "retry-after": "1" });
-  });
-  await assert.rejects(
-    drain(anthropicAdapter, claudeBackend, input({ signal: controller.signal })),
-    { name: "BackendError", kind: "cancelled" },
-  );
-  assert.equal(seen.requests, 1);
-});
+test(
+  "cancelling while Claude's retry waits ends the run at once",
+  { timeout: 30_000 },
+  async (t) => {
+    process.env.TEST_KEY = "sk-test";
+    const controller = new AbortController();
+    // The clock stands still, so only the abort can end the wait.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const seen = onceFailingClaudeApi(() => {
+      setImmediate(() => setImmediate(() => controller.abort()));
+      return claudeFailure(529, { "retry-after": "1" });
+    });
+    await assert.rejects(
+      drain(anthropicAdapter, claudeBackend, input({ signal: controller.signal })),
+      { name: "BackendError", kind: "cancelled" },
+    );
+    assert.equal(seen.requests, 1);
+  },
+);
 
 test("a Claude API that can't be reached fails as unavailable", async () => {
   process.env.TEST_KEY = "sk-test";
