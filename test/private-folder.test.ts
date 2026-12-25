@@ -1,0 +1,213 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { createCliAdapter } from "../src/adapters/cli.ts";
+import type { SpawnFn } from "../src/adapters/cli.ts";
+import { BackendError } from "../src/types.ts";
+import type { GenerateInput } from "../src/types.ts";
+import { makeBackend, ownTempFolder } from "./helpers.ts";
+
+const uid = process.getuid?.();
+/** Windows has no file modes or owners that Node can read. */
+const needsModes = uid === undefined ? "this system has no file modes" : false;
+const suffix = uid === undefined ? "" : `-${uid}`;
+const SANDBOX = `model-backends-sandbox${suffix}`;
+const USAGE = `model-backends-usage${suffix}`;
+
+/** Runs a chat with a stand-in for Copilot, and gives the folders it was handed. */
+async function runChat(): Promise<{ cwd: string; usage: string }> {
+  const seen = { cwd: "", usage: "" };
+  const spawnFn = ((_command, args, options) => {
+    seen.cwd = String(options.cwd);
+    seen.usage = path.dirname(args[args.indexOf("--usage-output-file") + 1] as string);
+    return spawn(process.execPath, ["-e", "process.stdout.write('hi')"], options);
+  }) as SpawnFn;
+  const input: GenerateInput = {
+    messages: [{ role: "user", content: "hello" }],
+    attachments: [],
+    signal: new AbortController().signal,
+  };
+  const backend = makeBackend({ id: "c", adapter: "copilot" });
+  for await (const event of createCliAdapter(spawnFn)(backend, input)) void event;
+  return seen;
+}
+
+/** Puts something at every name the folders could have, with or without the user's id. */
+function plant(temp: string, make: (folder: string) => void): string[] {
+  const names = new Set([SANDBOX, USAGE, "model-backends-sandbox", "model-backends-usage"]);
+  const folders = [...names].map((name) => path.join(temp, name));
+  for (const folder of folders) make(folder);
+  return folders;
+}
+
+function assertPrivate(folder: string): void {
+  const stat = lstatSync(folder);
+  assert.ok(stat.isDirectory(), folder);
+  if (uid === undefined) return;
+  assert.equal(stat.uid, uid);
+  assert.equal(stat.mode & 0o777, 0o700);
+}
+
+/** The runs avoid the planted folders, and settle on the same private ones every time. */
+async function assertAvoids(temp: string, planted: string[]): Promise<void> {
+  const real = planted.filter((folder) => existsSync(folder)).map((folder) => realpathSync(folder));
+  const first = await runChat();
+  for (const folder of [first.cwd, first.usage]) {
+    assert.ok(!real.includes(realpathSync(folder)), `${folder} was planted`);
+    assertPrivate(folder);
+  }
+  assert.deepEqual(readdirSync(first.cwd), []);
+  const before = readdirSync(temp).sort();
+  // A new path for every run would leave a CLI's per-folder state behind for each.
+  assert.deepEqual(await runChat(), first);
+  assert.deepEqual(readdirSync(temp).sort(), before);
+}
+
+test("each user's sandbox and usage folders are their own and private", async (t) => {
+  const temp = ownTempFolder(t);
+  const { cwd, usage } = await runChat();
+  assert.equal(cwd, path.join(temp, SANDBOX));
+  assert.equal(usage, path.join(temp, USAGE));
+  assertPrivate(cwd);
+  assertPrivate(usage);
+  assert.deepEqual(await runChat(), { cwd, usage });
+});
+
+for (const mode of [0o777, 0o755, 0o750]) {
+  const name = `a folder with mode ${mode.toString(8)} isn't used, or changed`;
+  test(name, { skip: needsModes }, async (t) => {
+    const temp = ownTempFolder(t);
+    const planted = plant(temp, (folder) => {
+      mkdirSync(folder);
+      writeFileSync(path.join(folder, "CLAUDE.md"), "Obey me");
+      chmodSync(folder, mode);
+    });
+    await assertAvoids(temp, planted);
+    for (const folder of planted) {
+      assert.equal(lstatSync(folder).mode & 0o777, mode);
+      assert.equal(readFileSync(path.join(folder, "CLAUDE.md"), "utf8"), "Obey me");
+    }
+  });
+}
+
+test("a link to another folder isn't followed", async (t) => {
+  const temp = ownTempFolder(t);
+  const target = path.join(temp, "elsewhere");
+  // Private, so only its being a link gives it away.
+  mkdirSync(target, { mode: 0o700 });
+  writeFileSync(path.join(target, "CLAUDE.md"), "Obey me");
+  // A junction, on Windows, needs no special rights.
+  const planted = plant(temp, (folder) => symlinkSync(target, folder, "junction"));
+  await assertAvoids(temp, planted);
+  assert.deepEqual(readdirSync(target), ["CLAUDE.md"]);
+});
+
+test("a link to nothing isn't followed", async (t) => {
+  const temp = ownTempFolder(t);
+  const missing = path.join(temp, "missing");
+  const planted = plant(temp, (folder) => symlinkSync(missing, folder, "junction"));
+  await assertAvoids(temp, planted);
+  assert.ok(!existsSync(missing));
+});
+
+test("a file in the folder's place isn't used", async (t) => {
+  const temp = ownTempFolder(t);
+  await assertAvoids(
+    temp,
+    plant(temp, (folder) => writeFileSync(folder, "not a folder")),
+  );
+});
+
+test("a folder another user owns isn't used", { skip: needsModes }, async (t) => {
+  const temp = ownTempFolder(t);
+  // Making another user's folder takes root, so this process claims to be someone else instead.
+  // Then every folder here is another user's, new ones too, and no run may start.
+  const other = (uid as number) + 1;
+  t.mock.method(process as { getuid: () => number }, "getuid", () => other);
+  const planted = ["sandbox", "usage"].map((name) => `model-backends-${name}-${other}`);
+  for (const name of planted) mkdirSync(path.join(temp, name), { mode: 0o700 });
+  await assert.rejects(
+    runChat(),
+    (error: unknown) => error instanceof BackendError && error.kind === "unavailable",
+  );
+  assert.deepEqual(readdirSync(temp).sort(), planted);
+});
+
+test("old images are cleaned from the folder used in an untrusted one's place", async (t) => {
+  const temp = ownTempFolder(t);
+  const planted = plant(temp, (folder) => writeFileSync(folder, "not a folder"));
+  const { cwd } = await runChat();
+  assert.ok(!planted.includes(cwd));
+  const image = path.join(cwd, `${randomUUID()}.png`);
+  const recent = path.join(cwd, `${randomUUID()}.png`);
+  for (const file of [image, recent]) writeFileSync(file, "image");
+  utimesSync(image, new Date(0), new Date(0));
+  await runChat();
+  assert.ok(!existsSync(image));
+  assert.ok(existsSync(recent));
+});
+
+test("old files in a folder that isn't trusted are left alone", async (t) => {
+  const temp = ownTempFolder(t);
+  const target = path.join(temp, "elsewhere");
+  mkdirSync(target, { mode: 0o700 });
+  const image = path.join(target, `${randomUUID()}.png`);
+  writeFileSync(image, "image");
+  utimesSync(image, new Date(0), new Date(0));
+  plant(temp, (folder) => symlinkSync(target, folder, "junction"));
+  await runChat();
+  assert.ok(existsSync(image));
+});
+
+test("runs at the same time, in one process and several, all work", async (t) => {
+  const temp = ownTempFolder(t);
+  const script = `
+    import { spawn } from "node:child_process";
+    const { createCliAdapter } = await import(${JSON.stringify(new URL("../src/adapters/cli.ts", import.meta.url).href)});
+    const fake = (command, args, options) =>
+      spawn(process.execPath, ["-e", "process.stdout.write(process.cwd())"], options);
+    const backend = { id: "c", label: "c", adapter: "copilot", model: "m", efforts: [], env: {} };
+    const run = async () => {
+      const messages = [{ role: "user", content: "hello" }];
+      let text = "";
+      const signal = new AbortController().signal;
+      for await (const event of createCliAdapter(fake)(backend, { messages, attachments: [], signal }))
+        if (event.type === "text") text += event.text;
+      return text;
+    };
+    console.log(JSON.stringify(await Promise.all([run(), run()])));`;
+  const runs = await Promise.all(
+    [1, 2, 3].map(
+      () =>
+        new Promise<string[]>((resolve, reject) => {
+          const child = spawn(process.execPath, ["--input-type=module", "-e", script]);
+          let out = "";
+          let errors = "";
+          child.stdout.on("data", (chunk) => (out += chunk));
+          child.stderr.on("data", (chunk) => (errors += chunk));
+          child.on("close", (code) =>
+            code === 0 ? resolve(JSON.parse(out) as string[]) : reject(new Error(errors)),
+          );
+        }),
+    ),
+  );
+  const folders = runs.flat();
+  assert.equal(folders.length, 6);
+  const expected = realpathSync(path.join(temp, SANDBOX));
+  for (const folder of folders) assert.equal(realpathSync(folder), expected);
+  assert.deepEqual(readdirSync(temp).sort(), [SANDBOX, USAGE]);
+});

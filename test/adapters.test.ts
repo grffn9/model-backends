@@ -15,7 +15,6 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
-import type { TestContext } from "node:test";
 import {
   buildInvocation,
   childEnv,
@@ -37,7 +36,12 @@ import type {
   GenerateInput,
   OutputEvent,
 } from "../src/types.ts";
-import { antFolder, makeBackend, removeAntFolders } from "./helpers.ts";
+import { antFolder, makeBackend, ownTempFolder, removeAntFolders } from "./helpers.ts";
+
+/** The sandbox folder's name: each user's own, where the system has user ids. */
+const SANDBOX = ["model-backends-sandbox", process.getuid?.()]
+  .filter((part) => part !== undefined)
+  .join("-");
 
 const realFetch = globalThis.fetch;
 // The Anthropic SDK reads these from process.env, so tests point them at a temporary sign-in.
@@ -617,13 +621,14 @@ test("CLI adapter stops on timeout", async () => {
   );
 });
 
-test("CLI adapter runs chats in the empty sandbox and agents in their folder", async () => {
+test("CLI adapter runs chats in the empty sandbox and agents in their folder", async (t) => {
+  ownTempFolder(t);
   const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-folder-"));
   try {
     const adapter = createCliAdapter(fakeCli("process.stdout.write(process.cwd())"));
     const backend = makeBackend({ id: "c", adapter: "claude-cli" });
     const chat = textOf(await drain(adapter, backend));
-    assert.equal(path.basename(chat), "model-backends-sandbox");
+    assert.equal(path.basename(chat), SANDBOX);
     const agent = textOf(await drain(adapter, backend, input({ folder })));
     assert.equal(realpathSync(agent), realpathSync(folder));
   } finally {
@@ -670,7 +675,8 @@ function fakeCodex(after = "") {
 
 const codex = makeBackend({ id: "c", label: "Codex", adapter: "codex" });
 
-test("Codex reads attached images from files in the sandbox, gone after the run", async () => {
+test("Codex reads attached images from files in the sandbox, gone after the run", async (t) => {
+  ownTempFolder(t);
   const { spawnFn, images } = fakeCodex();
   const events = await drain(createCliAdapter(spawnFn), codex, input({ attachments: [PNG, JPG] }));
   const seen = JSON.parse(textOf(events)) as { files: { path: string; text: string }[] };
@@ -683,7 +689,7 @@ test("Codex reads attached images from files in the sandbox, gone after the run"
   );
   assert.equal(images.length, 2);
   for (const image of images) {
-    assert.equal(path.basename(path.dirname(image)), "model-backends-sandbox");
+    assert.equal(path.basename(path.dirname(image)), SANDBOX);
     assert.ok(!existsSync(image), image);
   }
 });
@@ -726,28 +732,9 @@ test("Codex's image files are deleted when the run fails, is cancelled or can't 
   }
 });
 
-/**
- * Gives one test a temp folder of its own. The test files run in processes of their own that share
- * the usual one, so another's CLI run would delete the old image files a test puts there.
- */
-function ownTempFolder(t: TestContext): string {
-  const folder = mkdtempSync(path.join(os.tmpdir(), "model-backends-test-"));
-  const names = ["TMPDIR", "TEMP", "TMP"];
-  const saved = names.map((name) => process.env[name]);
-  for (const name of names) process.env[name] = folder;
-  t.after(() => {
-    names.forEach((name, index) => {
-      if (saved[index] === undefined) delete process.env[name];
-      else process.env[name] = saved[index];
-    });
-    rmSync(folder, { recursive: true, force: true });
-  });
-  return folder;
-}
-
 test("image files a killed process left are deleted by the next CLI run, and no others", async (t) => {
-  const sandbox = path.join(ownTempFolder(t), "model-backends-sandbox");
-  mkdirSync(sandbox);
+  const sandbox = path.join(ownTempFolder(t), SANDBOX);
+  mkdirSync(sandbox, { mode: 0o700 });
   const HOUR = 60 * 60_000;
   const place = (name: string, ageMs: number) => {
     const file = path.join(sandbox, name);
