@@ -11,6 +11,7 @@ import type {
   Effort,
   FailureKind,
   GenerateInput,
+  LimitUsage,
   OutputEvent,
   SessionEvent,
   StepEvent,
@@ -79,6 +80,15 @@ const FALLS_BACK: ReadonlySet<FailureKind> = new Set([
   "refused",
 ]);
 
+/**
+ * A reading can outlive a window, which is full again once its reset time passes. It is kept, not
+ * dropped, since an account with no windows is judged by its credit balance.
+ */
+function sinceReset(limit: LimitUsage, now: number): LimitUsage {
+  const reset = limit.resetsAt !== null && limit.resetsAt <= now;
+  return reset ? { ...limit, used: 0, remaining: 1 } : limit;
+}
+
 function skipReason(backend: Backend, options: FallbackOptions, now: number): string | null {
   const account = options.accounts?.get(backend.account);
   if (options.ledger) {
@@ -92,7 +102,7 @@ function skipReason(backend: Backend, options: FallbackOptions, now: number): st
     }
   }
   if (account && options.live) {
-    const limits = options.live.get(account).limits;
+    const limits = options.live.get(account).limits?.map((limit) => sinceReset(limit, now));
     if (limits) {
       if (providerHeadroom(limits) <= 0) return "The provider reports no usage left";
       const own = modelHeadroom(limits, backend.model);
@@ -254,13 +264,14 @@ function record(
   });
 }
 
+/** Never shortens a pause: a run that ends later may have been given a sooner reset, or none. */
 function pause(options: FallbackOptions, backend: Backend, failure: BackendError, now: number) {
   if (!options.ledger) return;
   const until = now + (failure.retryAfterMs ?? DEFAULT_COOLDOWN_MS);
   const reason = `Limit reached: ${failure.message}`;
   if (options.accounts?.get(backend.account)?.limitScope === "model") {
-    options.ledger.setModelCooldown(backend.id, until, reason);
+    options.ledger.extendModelCooldown(backend.id, until, reason);
   } else {
-    options.ledger.setCooldown(backend.account, until, reason);
+    options.ledger.extendCooldown(backend.account, until, reason);
   }
 }
