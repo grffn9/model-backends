@@ -15,26 +15,46 @@ interface StreamChunk {
   error?: StreamError;
 }
 
-/** The input tokens that were read from the cache or written to it are part of prompt_tokens. */
+/**
+ * The input tokens that were read from the cache or written to it are part of prompt_tokens, and
+ * reasoning is part of completion_tokens, except at xAI (see outputTokensOf).
+ * https://developers.openai.com/api/docs/guides/reasoning
+ */
 interface ChunkUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
+  total_tokens?: number;
   prompt_tokens_details?: {
     cached_tokens?: number | null;
     cache_write_tokens?: number | null;
   } | null;
+  completion_tokens_details?: { reasoning_tokens?: number | null } | null;
 }
 
-/** The counts the host gave. A cache count it left out stays unset: unknown, not none. */
+/**
+ * All output tokens, reasoning included. xAI leaves reasoning out of completion_tokens, which shows
+ * in its total: the prompt, the completion and the reasoning.
+ * https://docs.x.ai/docs/api-reference
+ */
+function outputTokensOf(usage: ChunkUsage): number {
+  const output = usage.completion_tokens ?? 0;
+  const reasoning = usage.completion_tokens_details?.reasoning_tokens ?? 0;
+  const separate = usage.total_tokens === (usage.prompt_tokens ?? 0) + output + reasoning;
+  return separate ? output + reasoning : output;
+}
+
+/** The counts the host gave. A detail it left out stays unset: unknown, not none. */
 function usageEvent(usage: ChunkUsage): OutputEvent {
   const cached = usage.prompt_tokens_details?.cached_tokens;
   const written = usage.prompt_tokens_details?.cache_write_tokens;
+  const reasoning = usage.completion_tokens_details?.reasoning_tokens;
   return {
     type: "usage",
     inputTokens: usage.prompt_tokens ?? 0,
-    outputTokens: usage.completion_tokens ?? 0,
+    outputTokens: outputTokensOf(usage),
     ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
     ...(typeof written === "number" ? { cacheWriteTokens: written } : {}),
+    ...(typeof reasoning === "number" ? { reasoningTokens: reasoning } : {}),
   };
 }
 
