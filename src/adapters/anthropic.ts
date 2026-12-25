@@ -16,8 +16,12 @@ type ClaudeEffort = (typeof CLAUDE_EFFORTS)[number];
 const isClaudeEffort = (effort: Effort): effort is ClaudeEffort =>
   CLAUDE_EFFORTS.includes(effort as ClaudeEffort);
 
-/** Models that accept the server-side refusal fallback. */
-const HAS_SERVER_FALLBACK = /^claude-(opus-5(-5)?|sonnet-5-5|fable-5-[12])$/;
+/**
+ * Models that accept the server-side refusal fallback. Mythos models do too, for the few
+ * organizations that have them, but they aren't listed here.
+ * https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/fallback-models#permitted-fallback-models
+ */
+const HAS_SERVER_FALLBACK = /^claude-(opus-5(-[56])?|sonnet-5-[56]|fable-5(-[12])?)$/;
 
 /**
  * Refusal categories billed even when Claude declines before any output. In any other, the reply
@@ -251,6 +255,11 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
         yield { type: "usage", inputTokens: 0, outputTokens: 0 };
       }
       throw new BackendError("refused", "Claude declined this request");
+    }
+    // From Claude 5.6 on. The reply is billed but can't be used, though the same request may work.
+    // https://platform.claude.com/docs/en/build-with-claude/structured-outputs/troubleshooting#schema-enforcement-failed
+    if (final.stop_reason === "schema_enforcement_failed") {
+      throw new BackendError("unavailable", "Claude's reply didn't match the reply schema");
     }
   } catch (error) {
     const failure = redactError(toBackendError(error), keys);

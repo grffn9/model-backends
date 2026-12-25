@@ -72,13 +72,19 @@ async function drain(adapter: Adapter, backend: Backend, request = input()) {
 }
 
 /** Runs an adapter that fails, and returns what it sent before it did. */
-async function drainFailing(adapter: Adapter, backend: Backend, kind: FailureKind) {
+async function drainFailing(
+  adapter: Adapter,
+  backend: Backend,
+  kind: FailureKind,
+  request = input(),
+  message = /./,
+) {
   const events: OutputEvent[] = [];
   await assert.rejects(
     async () => {
-      for await (const event of adapter(backend, input())) events.push(event);
+      for await (const event of adapter(backend, request)) events.push(event);
     },
-    (error: BackendError) => error.kind === kind,
+    (error: BackendError) => error.kind === kind && message.test(error.message),
   );
   return events;
 }
@@ -1895,6 +1901,63 @@ test("a Claude refusal reports the tokens it is billed for", async () => {
   assert.deepEqual(await refuse("bio", ""), { type: "usage", inputTokens: 412, outputTokens: 0 });
   assert.deepEqual(await refuse("cyber", ""), { type: "usage", inputTokens: 0, outputTokens: 0 });
   assert.deepEqual(await refuse(null, ""), { type: "usage", inputTokens: 0, outputTokens: 0 });
+});
+
+test("Claude adapter asks for a refusal fallback on the models that have one", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const sent = async (model: string) => {
+    const bodies: Record<string, unknown>[] = [];
+    const seen = fakeClaudeApi(200, bodies);
+    await drain(anthropicAdapter, { ...claudeBackend, model });
+    return {
+      fallbacks: bodies[0]?.fallbacks,
+      beta: /server-side-fallback-2026-07-01/.test(seen[0]?.get("anthropic-beta") ?? ""),
+    };
+  };
+  for (const model of [
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-fable-5",
+    "claude-opus-5-6",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-5",
+  ]) {
+    assert.deepEqual(await sent(model), { fallbacks: "default", beta: true }, model);
+  }
+  for (const model of ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-4-8"]) {
+    assert.deepEqual(await sent(model), { fallbacks: undefined, beta: false }, model);
+  }
+});
+
+test("a Claude reply that doesn't match its schema fails, after the usage it is billed for", async () => {
+  process.env.TEST_KEY = "sk-test";
+  // The JSON can be cut short, or missing.
+  for (const text of ['{"answer":', ""]) {
+    fakeClaudeApi(
+      200,
+      [],
+      claudeSse([
+        claudeStart({ input_tokens: 412, output_tokens: 0 }),
+        ...(text ? claudeText(text) : []),
+        {
+          type: "message_delta",
+          delta: { stop_reason: "schema_enforcement_failed", stop_sequence: null },
+          usage: { output_tokens: 7 },
+        },
+        { type: "message_stop" },
+      ]),
+    );
+    const events = await drainFailing(
+      anthropicAdapter,
+      { ...claudeBackend, model: "claude-opus-5-6" },
+      "unavailable",
+      input({ replySchema: REPLY_SCHEMA }),
+      /didn't match the reply schema/,
+    );
+    assert.deepEqual(usageOf(events).at(-1), { type: "usage", inputTokens: 412, outputTokens: 7 });
+  }
 });
 
 test("Claude adapter asks for a fresh ant login when the sign-in is rejected", async () => {
