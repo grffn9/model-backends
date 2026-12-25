@@ -1266,6 +1266,17 @@ test("an agy that is signed out, fails or prints no JSON is reported plainly", a
   );
 });
 
+test("an agy usage failure never quotes a key, also from an app's own runCli", async () => {
+  const read = antigravityReader({
+    env: { GH_TOKEN: "host-made-up", AWS_SESSION_TOKEN: "inherited-made-up" },
+    runCli: () => Promise.reject(new Error("agy failed: host-made-up inherited-made-up")),
+  });
+  await assert.rejects(read(antigravityAccount, AbortSignal.timeout(1000)), {
+    name: "LiveUsageError",
+    message: "agy failed: [key] [key]",
+  });
+});
+
 test("Antigravity usage is read in the background, so a slow agy never holds up a refresh", async () => {
   const time = clock();
   let answer: (limits: LimitUsage[]) => void = () => {};

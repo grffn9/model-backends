@@ -147,6 +147,26 @@ test("agy lists in the backend's own environment, without keys", async () => {
   assert.equal(seen.GEMINI_API_KEY, undefined);
 });
 
+test("an agy failure never quotes a key, also from an app's own run", async () => {
+  const lister = modelLister("agy", {
+    env: { GITHUB_TOKEN: "host-made-up", AWS_SESSION_TOKEN: "inherited-made-up" },
+    run: () =>
+      Promise.reject(
+        new Error("agy failed: host-made-up inherited-made-up own-made-up login-made-up"),
+      ),
+  }) as ModelLister;
+  const backend = makeBackend({
+    id: "a",
+    adapter: "agy",
+    env: { AGY_TOKEN: "own-made-up" },
+    login: { AGY_SECRET: "login-made-up" },
+  });
+  await assert.rejects(lister(backend, signal), {
+    name: "ModelListError",
+    message: "agy failed: [key] [key] [key] [key]",
+  });
+});
+
 test("an agy that lists nothing is an error, not an empty account", async () => {
   const lister = modelLister("agy", { run: async () => "Fetching available models...\n" });
   await assert.rejects(
