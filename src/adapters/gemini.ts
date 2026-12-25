@@ -144,13 +144,15 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
           ? { ...usage, promptTokenCount, cachedContentTokenCount }
           : { ...usage, ...chunk.usageMetadata };
         const cached = usage.cachedContentTokenCount;
+        const thoughts = usage.thoughtsTokenCount;
         // Goes out as it arrives, so a caller that cancels still has what was reported by then.
         yield {
           type: "usage",
           inputTokens: usage.promptTokenCount ?? 0,
-          outputTokens: (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0),
+          outputTokens: (usage.candidatesTokenCount ?? 0) + (thoughts ?? 0),
           // A count Gemini left out stays unset: unknown, not none.
           ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
+          ...(typeof thoughts === "number" ? { reasoningTokens: thoughts } : {}),
         };
       }
       for (const part of candidate?.content?.parts ?? []) {
