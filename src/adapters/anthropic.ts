@@ -5,8 +5,8 @@ import { claudeCredential } from "../claude-auth.ts";
 import { applyEffort } from "../effort.ts";
 import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
-import type { Adapter, Effort, GenerateInput, OutputEvent } from "../types.ts";
-import { parseRetryAfter } from "./http.ts";
+import type { Adapter, Effort, FailureKind, GenerateInput, OutputEvent } from "../types.ts";
+import { kindOfStatus, parseRetryAfter } from "./http.ts";
 
 const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
 type ImageType = (typeof IMAGE_TYPES)[number];
@@ -105,34 +105,41 @@ export function buildMessages({
   });
 }
 
+/**
+ * The HTTP status of each error type that isn't `unavailable`. An error event in a stream has only
+ * the type, since the stream's own status was 200.
+ * https://platform.claude.com/docs/en/api/errors#http-errors
+ */
+const STATUS_OF_TYPE: ReadonlyMap<string | null, number> = new Map([
+  ["invalid_request_error", 400],
+  ["authentication_error", 401],
+  ["billing_error", 402],
+  ["permission_error", 403],
+  ["request_too_large", 413],
+  ["rate_limit_error", 429],
+]);
+
+function kindOfApiError({ status, type }: InstanceType<typeof Anthropic.APIError>): FailureKind {
+  // A conflict passes, and the SDK has already tried again.
+  if (status === 409) return "unavailable";
+  const known = status ?? STATUS_OF_TYPE.get(type);
+  return known ? kindOfStatus(known) : "unavailable";
+}
+
 function toBackendError(error: unknown): BackendError {
   if (error instanceof BackendError) return error;
   if (error instanceof Anthropic.APIUserAbortError) {
     return new BackendError("cancelled", "Request cancelled");
   }
-  if (error instanceof Anthropic.RateLimitError) {
-    return new BackendError(
-      "rate_limit",
-      error.message,
-      parseRetryAfter(error.headers?.get("retry-after")),
-    );
-  }
-  if (
-    error instanceof Anthropic.AuthenticationError ||
-    error instanceof Anthropic.PermissionDeniedError ||
-    // An `ant auth login` token that has expired and can no longer be refreshed.
-    error instanceof WorkloadIdentityError
-  ) {
-    return new BackendError("auth", error.message);
-  }
-  if (error instanceof Anthropic.NotFoundError) {
-    return new BackendError("unavailable", error.message);
-  }
-  if (error instanceof Anthropic.BadRequestError) {
-    return new BackendError("bad_request", error.message);
-  }
+  // An `ant auth login` token that has expired and can no longer be refreshed.
+  if (error instanceof WorkloadIdentityError) return new BackendError("auth", error.message);
   if (error instanceof Anthropic.APIError) {
-    return new BackendError("unavailable", error.message);
+    const kind = kindOfApiError(error);
+    return new BackendError(
+      kind,
+      error.message,
+      kind === "rate_limit" ? parseRetryAfter(error.headers?.get("retry-after")) : undefined,
+    );
   }
   if (error instanceof Error && error.cause instanceof SyntaxError) {
     // The parser's own message quotes a piece of the event, which may be a piece of a key.

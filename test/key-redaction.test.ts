@@ -159,7 +159,6 @@ interface Provider {
   stream: (message: string) => string;
   /** A stream that says something, then sends text that isn't JSON. */
   garbled?: (text: string) => string;
-  kinds: Record<number, FailureKind>;
 }
 
 const sse = (data: string[]) => data.map((line) => `data: ${line}\n\n`).join("");
@@ -203,7 +202,6 @@ const PROVIDERS: Provider[] = [
         JSON.stringify({ error: { message } }),
       ]),
     // Text that isn't JSON is skipped, since hosts send keep-alive comments as data.
-    kinds: KINDS,
   },
   {
     name: "gemini",
@@ -215,7 +213,6 @@ const PROVIDERS: Provider[] = [
         JSON.stringify({ error: { message } }),
       ]),
     garbled: (text) => sse([text]),
-    kinds: KINDS,
   },
   {
     name: "anthropic",
@@ -232,7 +229,6 @@ const PROVIDERS: Provider[] = [
         error: { type: "api_error", message },
       })}\n\n`,
     garbled: (text) => `${claudeStart}event: content_block_delta\ndata: ${text}\n\n`,
-    kinds: { ...KINDS, 402: "unavailable" },
   },
 ];
 
@@ -292,10 +288,10 @@ test("a person's key is the one in use, not the host's", () => {
   );
 });
 
-for (const { name, backend, adapter, stream, garbled, kinds } of PROVIDERS) {
+for (const { name, backend, adapter, stream, garbled } of PROVIDERS) {
   test(`${name}: a refusal that quotes the key is thrown, sent and stored without it`, async () => {
     process.env.TEST_KEY = KEY;
-    for (const [status, kind] of Object.entries(kinds)) {
+    for (const [status, kind] of Object.entries(KINDS)) {
       answerWith(refusal(suspended(KEY)), Number(status));
       const outcome = await failing(backend, adapter);
       assertClean(outcome);
