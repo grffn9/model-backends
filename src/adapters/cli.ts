@@ -1,5 +1,4 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
-import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -20,6 +19,7 @@ import { withoutSecrets } from "../secret-env.ts";
 import { prepareMcp } from "./cli-mcp.ts";
 import type { McpInvocation, PreparedMcp } from "./cli-mcp.ts";
 import { writePrivateJson } from "./private-file.ts";
+import { TREE_OPTIONS, processTree } from "./process-tree.ts";
 import type { PrivateFile } from "./private-file.ts";
 import { AgentStream, parseCopilotUsage, usageSince } from "./agent-stream.ts";
 import type { StreamEvent } from "./agent-stream.ts";
@@ -501,17 +501,6 @@ function readUsageFile(file: string): TokenUsage | null {
   }
 }
 
-function killTree(child: ChildProcessWithoutNullStreams): void {
-  if (process.platform === "win32" && child.pid) {
-    nodeSpawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-    }).on("error", () => child.kill());
-    return;
-  }
-  child.kill("SIGTERM");
-}
-
 function msUntilNextMonth(now: number): number {
   const date = new Date(now);
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) - now;
@@ -636,18 +625,27 @@ export function createCliAdapter(
     const child = spawn(command, args, {
       cwd: input.folder || sandboxDir(),
       env: childVariables,
-      windowsHide: true,
+      ...TREE_OPTIONS,
     });
+    const tree = processTree(child);
 
     let spawnError: Error | undefined;
     let stderr = "";
     let timedOut = false;
+    /** The CLI was stopped, but something that got away holds its output open. */
+    let abandoned = false;
     const closed = new Promise<number | null>((resolve) => {
       child.on("error", (error) => {
         spawnError = error;
         resolve(null);
       });
       child.on("close", (code) => resolve(code));
+      void tree.stopped.then(() => {
+        abandoned = true;
+        child.stdout.destroy();
+        child.stderr.destroy();
+        resolve(null);
+      });
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
@@ -656,7 +654,7 @@ export function createCliAdapter(
     child.stdin.on("error", () => {}); // The CLI may exit before reading all of stdin.
     child.stdin.end(stdin ?? "");
 
-    const stop = () => killTree(child);
+    const stop = () => tree.stop();
     const timer = setTimeout(
       () => {
         timedOut = true;
@@ -703,15 +701,19 @@ export function createCliAdapter(
     try {
       if (sessionId && !refused) yield { type: "session", id: sessionId };
       child.stdout.setEncoding("utf8");
-      for await (const chunk of child.stdout as AsyncIterable<string>) {
-        const clean = chunk.replace(ANSI, "");
-        if (clean.trim()) printed = true;
-        if (stream) {
-          yield* show(stream.push(clean));
-          yield* usageEvent(stream.usage);
-        } else {
-          yield* say(clean);
+      try {
+        for await (const chunk of child.stdout as AsyncIterable<string>) {
+          const clean = chunk.replace(ANSI, "");
+          if (clean.trim()) printed = true;
+          if (stream) {
+            yield* show(stream.push(clean));
+            yield* usageEvent(stream.usage);
+          } else {
+            yield* say(clean);
+          }
         }
+      } catch (error) {
+        if (!abandoned) throw error;
       }
       const code = await closed;
       const outcome = stream?.finish();
@@ -842,12 +844,13 @@ function runQuietly(
   return new Promise((resolve) => {
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(command, args, { cwd: sandboxDir(), env, windowsHide: true });
+      child = spawn(command, args, { cwd: sandboxDir(), env, ...TREE_OPTIONS });
     } catch {
       resolve();
       return;
     }
-    const timer = setTimeout(() => killTree(child), FORGET_TIMEOUT_MS);
+    const tree = processTree(child);
+    const timer = setTimeout(() => tree.stop(), FORGET_TIMEOUT_MS);
     timer.unref();
     const done = () => {
       clearTimeout(timer);
@@ -855,6 +858,11 @@ function runQuietly(
     };
     child.on("error", done);
     child.on("close", done);
+    void tree.stopped.then(() => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      done();
+    });
     child.stdin.on("error", () => {});
     child.stdin.end();
     child.stdout.resume();
