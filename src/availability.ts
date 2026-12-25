@@ -13,18 +13,40 @@ function isFile(candidate: string): boolean {
   }
 }
 
+/**
+ * What to add to a command's name on Windows, in order; "" is the name as given. Windows can't run
+ * a file by a name with no extension, such as the shell script npm puts beside `npm.cmd`, so a
+ * runnable file comes first, and only a path is ever matched without an extension.
+ */
+function windowsExtensions(command: string, isPath: boolean, env: Env): string[] {
+  const runnable = (env.PATHEXT || ".EXE;.CMD;.BAT").split(";").filter(Boolean);
+  const own = path.win32.extname(command).toLowerCase();
+  if (runnable.some((extension) => extension.toLowerCase() === own)) return ["", ...runnable];
+  return own || isPath ? [...runnable, ""] : runnable;
+}
+
 /** Finds a command on PATH, honoring PATHEXT on Windows. */
 export function findCommand(command: string, env: Env = process.env): string | null {
-  const extensions =
-    process.platform === "win32"
-      ? ["", ...(env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";").filter(Boolean)]
-      : [""];
+  return findCommandOn(process.platform, command, env, isFile);
+}
+
+/** findCommand for a given platform and set of files, so every system can test the Windows rules. */
+export function findCommandOn(
+  platform: NodeJS.Platform,
+  command: string,
+  env: Env,
+  fileExists: (file: string) => boolean,
+): string | null {
+  const windows = platform === "win32";
+  const paths = windows ? path.win32 : path.posix;
+  const isPath = command.includes("/") || (windows && command.includes("\\"));
+  const extensions = windows ? windowsExtensions(command, isPath, env) : [""];
   const pathValue = env.PATH ?? env.Path ?? "";
-  const folders = command.includes(path.sep) ? [""] : pathValue.split(path.delimiter);
+  const folders = isPath ? [""] : pathValue.split(paths.delimiter);
   for (const folder of folders) {
     for (const extension of extensions) {
-      const candidate = path.join(folder, command + extension);
-      if (isFile(candidate)) return candidate;
+      const candidate = paths.join(folder, command + extension);
+      if (fileExists(candidate)) return candidate;
     }
   }
   return null;
