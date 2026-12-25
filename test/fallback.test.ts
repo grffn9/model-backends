@@ -434,3 +434,23 @@ test("stopping where no call is under way records nothing more", async () => {
   assert.deepEqual(await statuses("done", answers), ["ok"]);
   assert.deepEqual(await statuses("fallback", down), ["unavailable"]);
 });
+
+test("a run that timed out with only steps shown uses up the cap its usage passed", async () => {
+  const ledger = new UsageLedger(":memory:");
+  const accounts = new Map([
+    ["main", makeAccount("main", { limits: [{ window: "day", usd: 1 }] })],
+  ]);
+  const backends = [makeBackend({ id: "a", price: { input: 5, output: 0 } })];
+  const { adapters, calls } = scripted({
+    a: async function* () {
+      yield { type: "step", tool: "Read", summary: "Reading files" };
+      yield { type: "usage", inputTokens: 1_000_000, outputTokens: 0 };
+      throw new BackendError("timeout", "Took too long");
+    },
+  });
+  const options = { backends, adapters, accounts, ledger };
+  await assert.rejects(run(options), { kind: "timeout" });
+  await assert.rejects(run(options), { message: "No backend is available" });
+  assert.deepEqual(calls, ["a"]);
+  ledger.close();
+});

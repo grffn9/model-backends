@@ -12,9 +12,14 @@ interface Part {
   inlineData?: { mimeType: string; data: string };
 }
 
-/** Running totals for the call. candidatesTokenCount leaves out thinking, billed as output. */
+/**
+ * Running totals for the call. cachedContentTokenCount is part of promptTokenCount, while
+ * candidatesTokenCount leaves out thinking, billed as output.
+ * https://ai.google.dev/api/generate-content#UsageMetadata
+ */
 interface UsageMetadata {
   promptTokenCount?: number;
+  cachedContentTokenCount?: number;
   candidatesTokenCount?: number;
   thoughtsTokenCount?: number;
 }
@@ -95,13 +100,21 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
       if (chunk.usageMetadata) {
         // A safety stop bills the prompt and the chunks before it, but not its own output.
         // https://ai.google.dev/gemini-api/docs/billing
-        const { promptTokenCount = usage.promptTokenCount } = chunk.usageMetadata;
-        usage = unsafe ? { ...usage, promptTokenCount } : { ...usage, ...chunk.usageMetadata };
+        const {
+          promptTokenCount = usage.promptTokenCount,
+          cachedContentTokenCount = usage.cachedContentTokenCount,
+        } = chunk.usageMetadata;
+        usage = unsafe
+          ? { ...usage, promptTokenCount, cachedContentTokenCount }
+          : { ...usage, ...chunk.usageMetadata };
+        const cached = usage.cachedContentTokenCount;
         // Goes out as it arrives, so a caller that cancels still has what was reported by then.
         yield {
           type: "usage",
           inputTokens: usage.promptTokenCount ?? 0,
           outputTokens: (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0),
+          // A count Gemini left out stays unset: unknown, not none.
+          ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
         };
       }
       for (const part of candidate?.content?.parts ?? []) {
