@@ -447,6 +447,26 @@ test("a new sign-in that fails asks whether the old one still holds", async () =
   }
 });
 
+test("signing out deletes the folder even when claude auth logout can't run", async () => {
+  const { login, held, dir } = markedHarness();
+  writeFileSync(path.join(dir, ".credentials.json"), "{}");
+  const signingOut = login.signOut();
+  held[0]!.fail(new Error("spawn failed"));
+  await assert.rejects(signingOut, /spawn failed/);
+  assert.equal(existsSync(dir), false);
+  assert.equal(login.connected(), false);
+});
+
+test("signing out deletes the folder when claude auth logout fails or times out", async () => {
+  for (const code of [1, null]) {
+    const { login, held, dir } = markedHarness();
+    const signingOut = login.signOut();
+    held[0]!.answer({ code, stdout: "" });
+    await signingOut;
+    assert.equal(existsSync(dir), false);
+  }
+});
+
 test("without Claude Code it says so", async () => {
   const login = new ClaudeLogin({
     folder: folder(),

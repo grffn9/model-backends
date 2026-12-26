@@ -498,16 +498,20 @@ export class ClaudeLogin {
   }
 
   private async logOut(): Promise<void> {
-    const command = this.command();
-    if (command && existsSync(this.folder)) {
-      await this.run(command, ["auth", "logout"], {
-        cwd: this.folder,
-        env: this.env(),
-        timeoutMs: STATUS_TIMEOUT_MS,
-      });
+    try {
+      const command = this.command();
+      if (command && existsSync(this.folder)) {
+        await this.run(command, ["auth", "logout"], {
+          cwd: this.folder,
+          env: this.env(),
+          timeoutMs: STATUS_TIMEOUT_MS,
+        });
+      }
+    } finally {
+      // On Windows and Linux the credential is in the folder, so it goes whatever logout did.
+      this.state = "idle";
+      this.output = "";
+      rmSync(this.folder, { recursive: true, force: true });
     }
-    rmSync(this.folder, { recursive: true, force: true });
-    this.state = "idle";
-    this.output = "";
   }
 }
