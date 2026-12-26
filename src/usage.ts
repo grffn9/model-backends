@@ -338,7 +338,10 @@ export class UsageLedger {
           used,
           limit,
           remaining: Math.max(0, 1 - used / limit),
-          resetsAt: windowReset(rule.window, now, row.oldest),
+          resetsAt:
+            used >= limit && rule.window !== "month"
+              ? this.freedAt(account.id, rule.window, metric, used - limit, now)
+              : windowReset(rule.window, now, row.oldest),
         });
       }
     }
@@ -354,6 +357,29 @@ export class UsageLedger {
       cooldownUntil: cooldown?.until ?? null,
       cooldownReason: cooldown?.reason ?? null,
     };
+  }
+
+  /** When enough calls have left a rolling window to bring a used-up cap below its limit. */
+  private freedAt(
+    account: string,
+    window: Exclude<LimitWindow, "month">,
+    metric: "requests" | "tokens" | "usd",
+    over: number,
+    now: number,
+  ): number | null {
+    const amount = { requests: "weight", tokens: "input_tokens + output_tokens", usd: "usd" };
+    const calls = this.db
+      .prepare(
+        `SELECT ts, ${amount[metric]} AS amount FROM calls
+         WHERE account = ? AND ts >= ? AND ${COUNTED} ORDER BY ts`,
+      )
+      .all(account, windowStart(window, now)) as unknown as { ts: number; amount: number }[];
+    let left = 0;
+    for (const call of calls) {
+      left += call.amount;
+      if (left > over) return call.ts + ROLLING_MS[window];
+    }
+    return windowReset(window, now, calls.at(-1)?.ts ?? null);
   }
 
   recent(limit = 20): CallRecord[] {

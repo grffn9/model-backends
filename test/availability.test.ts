@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { findCommand, findCommandOn } from "../src/availability.ts";
+import { checkBackend, findCommand, findCommandOn } from "../src/availability.ts";
+import { makeBackend } from "./helpers.ts";
 
 const NODE = "C:\\Program Files\\nodejs";
 const TOOLS = "C:\\tools";
@@ -91,4 +92,12 @@ test("findCommand searches this machine's real files", (t) => {
   assert.equal(findCommand("mb-tool", env), file);
   assert.equal(findCommand(file.replaceAll(path.sep, "/"), env), file);
   assert.equal(findCommand("mb-missing", env), null);
+});
+
+test("a CLI backend with no command is checked for its adapter's own CLI", () => {
+  const check = (adapter: string) =>
+    checkBackend(makeBackend({ id: "x", adapter }), {}, () => false);
+  assert.equal(check("claude-cli").reason, "claude CLI not found");
+  assert.equal(check("codex").reason, "codex CLI not found");
+  assert.equal(check("an-app's-own").available, true);
 });

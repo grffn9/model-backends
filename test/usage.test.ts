@@ -418,3 +418,23 @@ test("a ledger from before the details gains them and keeps its calls", () => {
     rmSync(folder, { recursive: true, force: true });
   }
 });
+
+test("a used-up rolling cap resets when enough calls have left it, for each metric", () => {
+  const ledger = new UsageLedger(":memory:");
+  const account = makeAccount("main", {
+    limits: [{ window: "hour", requests: 2, tokens: 100, usd: 50 }],
+  });
+  const minute = 60_000;
+  const hour = 60 * minute;
+  ledger.record(call({ ts: NOW, inputTokens: 1, outputTokens: 0, usd: 1 }));
+  ledger.record(call({ ts: NOW + 50 * minute, inputTokens: 100, outputTokens: 0, usd: 1 }));
+  const resets = ledger
+    .headroom(account, NOW + 52 * minute)
+    .limits.map(({ metric, resetsAt }) => [metric, resetsAt]);
+  assert.deepEqual(resets, [
+    ["requests", NOW + hour],
+    ["tokens", NOW + 50 * minute + hour], // The first call leaving still leaves 100 of 100.
+    ["usd", NOW + hour],
+  ]);
+  ledger.close();
+});

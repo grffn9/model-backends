@@ -294,6 +294,16 @@ test("forgetting a Copilot session deletes its session-state folder", async () =
   assert.ok(existsSync(path.join(copilotHome, "session-state")));
 });
 
+test("a hand-built Claude Code backend with no command runs claude", async () => {
+  const commands: string[] = [];
+  const spawnFn: SpawnFn = (command, _args, options) => {
+    commands.push(command);
+    return spawn(process.execPath, ["-e", ""], options);
+  };
+  await drain(createCliAdapter(spawnFn), "claude-cli", { folder: tempFolder() }).catch(() => {});
+  assert.deepEqual(commands, ["claude"]);
+});
+
 test("forgetting a Codex or Antigravity session asks the CLI to delete it", async () => {
   const runs: { command: string; args: string[] }[] = [];
   const spawnFn: SpawnFn = (command, args, options) => {

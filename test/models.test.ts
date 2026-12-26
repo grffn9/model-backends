@@ -381,3 +381,18 @@ test("ModelLists gives up on a provider that doesn't answer in time", async () =
   await lists.refresh([makeBackend({ id: "a", adapter: "agy", account: "agy" })]);
   assert.match(lists.get("agy").error ?? "", /in time/);
 });
+
+test("a forced list waits out one already running, then lists again", async () => {
+  const waiting: ((models: ListedModel[]) => void)[] = [];
+  const lists = new ModelLists({ agy: () => new Promise((resolve) => waiting.push(resolve)) });
+  const backend = makeBackend({ id: "a", adapter: "agy", account: "agy" });
+  const before = lists.refresh([backend]);
+  const forced = lists.refresh([backend], true);
+  waiting[0]?.([]);
+  await before;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(waiting.length, 2);
+  waiting[1]?.([{ id: "new", label: "New", efforts: [], chat: true }]);
+  await forced;
+  assert.equal(lists.get("agy").models?.[0]?.id, "new");
+});

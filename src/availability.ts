@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import path from "node:path";
 import { claudeCredential } from "./claude-auth.ts";
+import { commandOf } from "./commands.ts";
 import type { Backend } from "./types.ts";
 
 type Env = Record<string, string | undefined>;
@@ -87,8 +88,9 @@ export function checkBackend(
     const credential = claudeCredential(backend, env);
     if (credential.type === "none") return { available: false, reason: credential.reason };
   }
-  if (backend.command && !hasCommand(backend.command)) {
-    return { available: false, reason: `${backend.command} CLI not found` };
+  const command = commandOf(backend);
+  if (command && !hasCommand(command)) {
+    return { available: false, reason: `${command} CLI not found` };
   }
   const down = serverReason?.(backend);
   if (down) return { available: false, reason: down };

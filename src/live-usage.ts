@@ -48,6 +48,11 @@ function parseTime(value: unknown): number | null {
   return Number.isFinite(time) ? time : null;
 }
 
+/** A number a provider gave, or NaN when it gave none: Number(null) and Number("") are 0. */
+function reading(value: unknown): number {
+  return value === null || value === "" ? NaN : Number(value);
+}
+
 /**
  * Reads GitHub's Copilot quota. It covers the billing source selected in GitHub settings, so
  * credits from another source show up only after switching to it there.
@@ -61,11 +66,11 @@ export function parseCopilotQuota(body: unknown): LimitUsage[] {
   if (credits.unlimited === true) return [];
 
   const limit = Number(credits.entitlement);
-  const remaining = Math.max(0, Number(credits.remaining ?? credits.quota_remaining));
+  const remaining = Math.max(0, reading(credits.remaining ?? credits.quota_remaining));
   if (!(limit > 0) || !Number.isFinite(remaining)) {
     throw new LiveUsageError("GitHub's reply had no Copilot credit allowance");
   }
-  const reported = Number(credits.credits_used);
+  const reported = reading(credits.credits_used);
   return [
     {
       window: "month",
@@ -90,14 +95,8 @@ const CLAUDE_FAMILY_WINDOWS: [string, string][] = [
 ];
 
 /** A percent-of-window limit, or null when the provider gave no usable number. */
-function percentLimit(
-  window: LimitWindow,
-  value: unknown,
-  resetsAt: unknown,
-  // Number(null) is 0, so a missing reading must be caught before converting.
-): LimitUsage | null {
-  if (value === null || value === undefined || value === "") return null;
-  const used = Number(value);
+function percentLimit(window: LimitWindow, value: unknown, resetsAt: unknown): LimitUsage | null {
+  const used = reading(value);
   if (!Number.isFinite(used)) return null;
   return {
     window,
@@ -178,7 +177,7 @@ function windowFor(seconds: number): LimitWindow {
 
 function parseCodexWindow(value: unknown): LimitUsage | null {
   if (!isRecord(value)) return null;
-  const used = Number(value.used_percent);
+  const used = reading(value.used_percent);
   const seconds = Number(value.limit_window_seconds);
   if (!Number.isFinite(used) || !(seconds > 0)) return null;
   const resetAt = Number(value.reset_at);
@@ -781,6 +780,8 @@ export interface LiveUsageOptions {
 interface Entry extends LiveReading {
   attemptedAt: number;
   pending: Promise<void> | null;
+  /** A forced read waiting for the pending one, which began before it was asked for. */
+  queued: Promise<void> | null;
   /** 429s in a row, to double the wait when the provider doesn't say how long. */
   rateLimits: number;
 }
@@ -890,9 +891,19 @@ export class LiveUsage {
       ...NO_READING,
       attemptedAt: -Infinity,
       pending: null,
+      queued: null,
       rateLimits: 0,
     };
-    if (entry.pending) return entry.pending;
+    if (entry.pending) {
+      // A source slow enough to have its own time limit isn't read twice in a row.
+      const slow = this.sourceTimeoutMs[source as LiveUsageSource] !== undefined;
+      if (!force || slow) return entry.pending;
+      entry.queued ??= entry.pending.then(() => {
+        entry.queued = null;
+        return this.refreshOne(account, true);
+      });
+      return entry.queued;
+    }
     if (entry.retryAt !== null && now < entry.retryAt) return Promise.resolve();
     const ttl = this.sourceTtlMs[source as LiveUsageSource] ?? this.ttlMs;
     if (!force && now - entry.attemptedAt < ttl) return Promise.resolve();
