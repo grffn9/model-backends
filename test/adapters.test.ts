@@ -1728,6 +1728,21 @@ test("a Gemini 429 pauses for the retry delay in its body", async () => {
   assert.equal(failure.retryAfterMs, 36_000);
 });
 
+test("a Gemini 400 is a rejected key only when its details say so", async () => {
+  const reason = (name: string) => ({
+    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+    reason: name,
+    domain: "googleapis.com",
+  });
+  const kindOf = async (status: number, message: string, details: unknown[]) =>
+    (await geminiFailure(status, geminiError(status, message, details))).kind;
+  const message = "API key not valid. Please pass a valid API key.";
+  assert.equal(await kindOf(400, message, [null, reason("API_KEY_INVALID")]), "auth");
+  assert.equal(await kindOf(400, message, []), "bad_request");
+  assert.equal(await kindOf(400, "API_KEY_INVALID", [reason("OTHER")]), "bad_request");
+  assert.equal(await kindOf(503, message, [reason("API_KEY_INVALID")]), "unavailable");
+});
+
 const claudeSse = (events: ({ type: string } & Record<string, unknown>)[]): string =>
   events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
 

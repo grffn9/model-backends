@@ -32,6 +32,8 @@ interface GeminiError extends StreamError {
 
 /** The fields read from an error's details, which are of several types. */
 interface ErrorDetail {
+  /** ErrorInfo's. */
+  reason?: unknown;
   /** RetryInfo's, such as "36s" or "34.07s". */
   retryDelay?: unknown;
   /** QuotaFailure's. */
@@ -123,6 +125,11 @@ function withDetails(failure: BackendError, error: GeminiError | undefined): Bac
   if (!error) return failure;
   if (failure.kind === "rate_limit" && failure.retryAfterMs === undefined) {
     return new BackendError("rate_limit", failure.message, retryDelayMs(error));
+  }
+  // Gemini answers a wrong key with a 400, as it does a bad request.
+  const details: ErrorDetail[] = objectsIn(error.details);
+  if (failure.kind === "bad_request" && details.some((d) => d.reason === "API_KEY_INVALID")) {
+    return new BackendError("auth", failure.message);
   }
   return failure;
 }
