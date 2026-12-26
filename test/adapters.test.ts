@@ -1095,6 +1095,40 @@ test("an OpenAI-compatible stop, length limit or unknown finish reason ends an a
   }
 });
 
+test("a stream that ends before its end marker is unavailable, not a finished answer", async () => {
+  process.env.TEST_KEY = "key";
+  const openai = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const openaiChunk = (finish_reason?: string | null) =>
+    JSON.stringify({ choices: [{ delta: { content: "Hel" }, finish_reason }] });
+  const cutOff: [Adapter, Backend, string[], string][] = [
+    [openaiAdapter, openai, [openaiChunk()], "Hel"],
+    [openaiAdapter, openai, [openaiChunk(null), openaiChunk("")], "HelHel"],
+    [openaiAdapter, openai, [], ""],
+    [geminiAdapter, geminiBackend, [geminiChunk("Hel")], "Hel"],
+    [geminiAdapter, geminiBackend, [], ""],
+  ];
+  for (const [adapter, backend, lines, text] of cutOff) {
+    globalThis.fetch = (async () => sseResponse(lines)) as unknown as typeof fetch;
+    const events = await drainFailing(
+      adapter,
+      backend,
+      "unavailable",
+      input(),
+      /before it was done/,
+    );
+    assert.equal(textOf(events), text);
+  }
+  // Either marker is enough on an OpenAI-compatible host.
+  for (const lines of [[openaiChunk("stop")], [openaiChunk(), "[DONE]"]]) {
+    globalThis.fetch = (async () => sseResponse(lines)) as unknown as typeof fetch;
+    assert.equal(textOf(await drain(openaiAdapter, openai)), "Hel");
+  }
+  // A refusal stays one, though the stream was cut off after it.
+  globalThis.fetch = (async () =>
+    sseResponse(['{"choices":[{"delta":{"refusal":"No."}}]}'])) as unknown as typeof fetch;
+  await drainFailing(openaiAdapter, openai, "refused");
+});
+
 test("OpenAI-compatible adapter streams text and usage", async () => {
   process.env.TEST_KEY = "key";
   let sent: { url: string; auth: string | null; body: Record<string, unknown> } | undefined;
@@ -1187,7 +1221,9 @@ test("OpenAI-compatible usage has the reasoning its host reports, counted once i
 
 test("OpenAI-compatible adapter sends reasoning_effort only when there is one", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
+  const bodies = recordBodies(() =>
+    sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}', "[DONE]"]),
+  );
   const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
   await drain(openaiAdapter, backend, input({ effort: "max" }));
   await drain(openaiAdapter, backend);
@@ -1197,7 +1233,9 @@ test("OpenAI-compatible adapter sends reasoning_effort only when there is one", 
 
 test("OpenAI-compatible adapter sends images and text files with the last message, in order", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
+  const bodies = recordBodies(() =>
+    sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}', "[DONE]"]),
+  );
   const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
   const earlier = [
     { role: "user" as const, content: "hi" },
@@ -1252,7 +1290,9 @@ test("OpenAI-compatible adapter makes no request with an attachment it can't sen
 
 test("OpenAI-compatible adapter asks for a strict JSON schema only when given one", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"{}"}}]}']));
+  const bodies = recordBodies(() =>
+    sseResponse(['{"choices":[{"delta":{"content":"{}"}}]}', "[DONE]"]),
+  );
   const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
   await drain(openaiAdapter, backend, input({ replySchema: REPLY_SCHEMA }));
   await drain(openaiAdapter, backend);
@@ -1280,9 +1320,7 @@ test("a refusal in place of a structured reply is a refusal, not an empty answer
 
 test("Gemini adapter sends the effort as a thinking level", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() =>
-    sseResponse([JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] })]),
-  );
+  const bodies = recordBodies(() => sseResponse([geminiChunk("ok", undefined, "STOP")]));
   const backend = makeBackend({ id: "g", adapter: "gemini", apiKeyEnv: "TEST_KEY" });
   await drain(geminiAdapter, backend, input({ effort: "minimal" }));
   await drain(geminiAdapter, backend);
@@ -1350,7 +1388,7 @@ test("OpenAI-compatible adapter sends no key to a local server without one, and 
   const sent: RequestInit[] = [];
   globalThis.fetch = (async (_url: string, init: RequestInit) => {
     sent.push(init);
-    return sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']);
+    return sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}', "[DONE]"]);
   }) as typeof fetch;
   const local = makeBackend({ id: "l", baseUrl: "http://localhost:11434/v1" });
   assert.equal(textOf(await drain(openaiAdapter, local)), "ok");
@@ -1390,6 +1428,7 @@ test("Gemini adapter sends attachments and returns images", async () => {
                 { inlineData: { mimeType: "image/png", data: "AAAA" } },
               ],
             },
+            finishReason: "STOP",
           },
         ],
         usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5, thoughtsTokenCount: 6 },
@@ -1502,10 +1541,11 @@ test("Gemini usage has the cached input it reports, out of the input tokens", as
     ],
   );
   // A reported 0 is a count, while a missing one is unknown.
-  assert.deepEqual(await usageFor(geminiChunk("Hi", { ...reported, cachedContentTokenCount: 0 })), [
-    { ...counts, cachedInputTokens: 0 },
-  ]);
-  assert.deepEqual(await usageFor(geminiChunk("Hi", reported)), [counts]);
+  assert.deepEqual(
+    await usageFor(geminiChunk("Hi", { ...reported, cachedContentTokenCount: 0 }, "STOP")),
+    [{ ...counts, cachedInputTokens: 0 }],
+  );
+  assert.deepEqual(await usageFor(geminiChunk("Hi", reported, "STOP")), [counts]);
 });
 
 test("a Gemini safety stop reports the cached part of the prompt it is billed for", async () => {
@@ -2280,7 +2320,9 @@ test("defaultAdapters takes an app's own adapter, to add or to replace one", () 
 
 test("custom instructions go to OpenAI-compatible APIs as a system message", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
+  const bodies = recordBodies(() =>
+    sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}', "[DONE]"]),
+  );
   const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
   await drain(openaiAdapter, backend, input({ instructions: "Answer in French." }));
   await drain(openaiAdapter, backend);
@@ -2294,9 +2336,7 @@ test("custom instructions go to OpenAI-compatible APIs as a system message", asy
 
 test("custom instructions go to Gemini as its system instruction", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() =>
-    sseResponse([JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] })]),
-  );
+  const bodies = recordBodies(() => sseResponse([geminiChunk("ok", undefined, "STOP")]));
   const backend = makeBackend({ id: "g", adapter: "gemini", apiKeyEnv: "TEST_KEY" });
   await drain(geminiAdapter, backend, input({ instructions: "Answer in French." }));
   await drain(geminiAdapter, backend);

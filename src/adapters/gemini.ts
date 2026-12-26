@@ -118,6 +118,7 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
 
     let usage: UsageMetadata = {};
     let first = true;
+    let ended = false;
     for await (const payload of readSse(response.body)) {
       const chunk = parseChunk(payload);
       if (chunk.error) throw errorFromEvent(chunk.error, keys);
@@ -164,7 +165,10 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
       }
       if (blocked) throw new BackendError("refused", `Blocked by Gemini: ${finishReason}`);
       if (failed) throw new BackendError("unavailable", `Gemini stopped early: ${finishReason}`);
+      if (finishReason) ended = true;
     }
+    // A connection closed cleanly partway looks like the end of the reply.
+    if (!ended) throw new BackendError("unavailable", "Gemini ended its reply before it was done");
   } catch (error) {
     throw redactError(errorFromFetch(error, input.signal), keys);
   }

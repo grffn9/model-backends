@@ -166,9 +166,13 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
     }
 
     let refused = false;
+    let ended = false;
     let failure: string | undefined;
     for await (const payload of readSse(response.body)) {
-      if (payload === "[DONE]") break;
+      if (payload === "[DONE]") {
+        ended = true;
+        break;
+      }
       let chunk: StreamChunk;
       try {
         chunk = JSON.parse(payload) as StreamChunk;
@@ -179,6 +183,7 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       const choice = chunk.choices?.[0];
       const { content: text, refusal } = choice?.delta ?? {};
       const finishReason = choice?.finish_reason;
+      if (finishReason) ended = true;
       // Usage comes in a later chunk, so a refusal or failure waits for the end of the stream.
       if (refusal || finishReason === "content_filter") refused = true;
       if (finishReason && FAILED.includes(finishReason)) failure = finishReason;
@@ -190,6 +195,10 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
     if (refused) throw new BackendError("refused", `${backend.label} declined this request`);
     if (failure) {
       throw new BackendError("unavailable", `${backend.label} stopped early: ${failure}`);
+    }
+    // A connection a host or proxy closes cleanly partway looks like the end of the reply.
+    if (!ended) {
+      throw new BackendError("unavailable", `${backend.label} ended its reply before it was done`);
     }
   } catch (error) {
     throw redactError(errorFromFetch(error, input.signal), keys);
