@@ -206,6 +206,30 @@ test("starting again ends the open sign-in, and its exit is ignored", async () =
   assert.equal(login.snapshot().state, "running");
 });
 
+test("a sign-in whose result can't be saved fails instead of ending the process", async () => {
+  const dir = folder();
+  const pty = new FakePty();
+  const login = new ClaudeLogin({
+    folder: dir,
+    command: "claude",
+    env: {},
+    spawnPty: () => pty,
+    run: async () => {
+      rmSync(dir, { recursive: true, force: true });
+      return { code: 0, stdout: '{"loggedIn":true}' };
+    },
+  });
+  await login.start();
+  pty.close(0);
+  await settle();
+  const snapshot = login.snapshot();
+  assert.equal(snapshot.state, "failed");
+  assert.match(snapshot.error, /Couldn't check or save the Claude sign-in/);
+  assert.ok(!snapshot.error.includes(dir), "a person isn't shown the server's folders");
+  assert.equal(snapshot.connected, false);
+  assert.throws(() => login.send("code"), /No Claude sign-in is open/);
+});
+
 test("typing with no sign-in open is refused", () => {
   const { login } = harness();
   assert.throws(() => login.send("code"), /No Claude sign-in is open/);

@@ -272,6 +272,12 @@ async function loadNodePty(): Promise<{ spawn: SpawnPty } | { problem: string }>
   return problem ? { problem } : { spawn };
 }
 
+/** " (ENOSPC)", or "": the person sees this, so not the message, which names the server's folders. */
+function errorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? ` (${code})` : "";
+}
+
 /** One person's Claude Code sign-in: their config folder, and the sign-in terminal while open. */
 export class ClaudeLogin {
   readonly folder: string;
@@ -376,12 +382,21 @@ export class ClaudeLogin {
   private async finished(pty: PtyProcess, exitCode: number): Promise<void> {
     if (this.pty !== pty) return; // cancelled, or another sign-in started
     clearTimeout(this.timer);
-    const signedIn = exitCode === 0 && (await this.status());
+    let signedIn: boolean;
+    let error = "Claude Code didn't finish signing in: try again";
+    try {
+      signedIn = exitCode === 0 && (await this.status());
+      if (this.pty !== pty) return;
+      if (signedIn) writeFileSync(path.join(this.folder, SIGNED_IN_MARKER), "");
+    } catch (cause) {
+      // The folder went away, or the disk is full. Nothing awaits this, so it must not reject.
+      signedIn = false;
+      error = `Couldn't check or save the Claude sign-in${errorCode(cause)}: try again`;
+    }
     if (this.pty !== pty) return;
-    if (signedIn) writeFileSync(path.join(this.folder, SIGNED_IN_MARKER), "");
     this.pty = null;
     this.state = signedIn ? "signed-in" : "failed";
-    this.error = signedIn ? "" : "Claude Code didn't finish signing in: try again";
+    this.error = signedIn ? "" : error;
   }
 
   /** Types a line, such as the code Claude's sign-in page shows, into the terminal. */
