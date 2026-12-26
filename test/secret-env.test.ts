@@ -77,3 +77,17 @@ test("withoutSecrets drops an OAuth app's client secret and refresh tokens", () 
   );
   assert.deepEqual(env, { GITHUB_APP_CLIENT_ID: "Iv1.x" });
 });
+
+test("withoutSecrets keeps Copilot's model provider only for a child on the host's sign-in", () => {
+  const provider = {
+    COPILOT_PROVIDER_BASE_URL: "https://models.example",
+    copilot_provider_bearer_token: "secret",
+    COPILOT_PROVIDERS_CONFIG: "/providers.json",
+  };
+  const env = { ...provider, COPILOT_MODEL: "gpt-6-luna", COPILOT_GH_HOST: "ghe.example" };
+  assert.deepEqual(withoutSecrets(env), {
+    COPILOT_MODEL: "gpt-6-luna",
+    COPILOT_GH_HOST: "ghe.example",
+  });
+  assert.deepEqual(withoutSecrets(env, { keepGithubTokens: true }), env);
+});
