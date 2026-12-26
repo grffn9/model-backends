@@ -764,6 +764,33 @@ test("image files a killed process left are deleted by the next CLI run, and no 
   for (const file of [running, ...notOurs]) assert.ok(existsSync(file), file);
 });
 
+test("settings files a killed process left are deleted by the next CLI run", async (t) => {
+  const temp = ownTempFolder(t);
+  const HOUR = 60 * 60_000;
+  const place = (name: string, ageMs: number) => {
+    const folder = path.join(temp, name);
+    mkdirSync(folder, { mode: 0o700 });
+    writeFileSync(path.join(folder, "mcp.json"), "{}");
+    const then = new Date(Date.now() - ageMs);
+    utimesSync(folder, then, then);
+    return folder;
+  };
+  const left = ["mcp-aB3dE6", "settings-aB3dE6", "schema-aB3dE6"].map((name) =>
+    place(`model-backends-${name}`, 4 * HOUR),
+  );
+  const kept = [
+    place("model-backends-mcp-zZ9yY8", 2 * HOUR),
+    place("model-backends-mcp-notes", 48 * HOUR),
+    place("model-backends-other-aB3dE6", 48 * HOUR),
+  ];
+  await drain(
+    createCliAdapter(fakeCli("process.stdout.write('hi')")),
+    makeBackend({ id: "c", adapter: "copilot" }),
+  );
+  for (const folder of left) assert.ok(!existsSync(folder), folder);
+  for (const folder of kept) assert.ok(existsSync(folder), folder);
+});
+
 test("an image this process is still using is kept, however old it is", async (t) => {
   ownTempFolder(t);
   const { spawnFn, images } = fakeCodex("setInterval(() => {}, 1000);");

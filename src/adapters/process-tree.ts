@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isMainThread } from "node:worker_threads";
 
@@ -42,7 +42,7 @@ export interface ProcessTree {
   stop(): void;
   /**
    * Settles once a stopped tree has had its time, when nothing more will come from it. A process
-   * that got away may still hold its output open. Never settles on Windows.
+   * that got away may still hold its output open.
    */
   stopped: Promise<void>;
 }
@@ -253,22 +253,35 @@ function forward(signal: NodeJS.Signals): void {
   }).unref();
 }
 
-function windowsTree(child: ChildProcessWithoutNullStreams): ProcessTree {
+function windowsTree(child: ChildProcess): ProcessTree {
+  let settle: () => void = () => {};
+  const stopped = new Promise<void>((resolve) => (settle = resolve));
+  const drain = () => void setTimeout(settle, DRAIN_MS).unref();
+  let stopping = false;
   const stop = () => {
-    if (!child.pid) {
-      child.kill("SIGTERM");
+    if (stopping) return;
+    stopping = true;
+    // Once the CLI has ended nothing leads to what it started, and its pid may be another's.
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
+      drain();
       return;
     }
+    const end = () => {
+      child.kill();
+      drain();
+    };
     spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
       stdio: "ignore",
       windowsHide: true,
-    }).on("error", () => child.kill());
+    })
+      .on("error", end)
+      .on("exit", end);
   };
-  return { stop, stopped: new Promise(() => {}) };
+  return { stop, stopped };
 }
 
 /** Follows a CLI just started with TREE_OPTIONS, so it can be stopped with all it started. */
-export function processTree(child: ChildProcessWithoutNullStreams): ProcessTree {
+export function processTree(child: ChildProcess): ProcessTree {
   if (process.platform === "win32") return windowsTree(child);
   // A CLI that couldn't be started has no pid, and nothing to stop.
   if (!child.pid) return { stop: () => {}, stopped: new Promise(() => {}) };

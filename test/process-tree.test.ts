@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createCliAdapter, forgetCliSession } from "../src/adapters/cli.ts";
 import type { SpawnFn } from "../src/adapters/cli.ts";
+import { runCli } from "../src/run-cli.ts";
 import { BackendError } from "../src/types.ts";
 import { makeBackend } from "./helpers.ts";
 
@@ -151,6 +152,80 @@ test("a cancel ends a run whose CLI has gone but whose command holds stdout", po
   controller.abort();
   assert.equal(await soon(result), "cancelled");
   await until(() => !alive(command), "the command to end");
+});
+
+for (const ending of ["cancelled", "timeout"] as const) {
+  test(`a leftover that holds stdout can't delay a run that was ${ending}`, async () => {
+    const { spawnFn, pids } = fakeCli({
+      cli: "setTimeout(() => process.exit(0), 500);",
+      spawnOptions: { stdio: "inherit", detached: true },
+    });
+    const controller = new AbortController();
+    const result = run(spawnFn, controller.signal, ending === "timeout" ? 6_000 : undefined);
+    const { cli } = await pids();
+    await until(() => !alive(cli), "the CLI to end");
+    if (ending === "cancelled") controller.abort();
+    assert.equal(await soon(result), ending);
+  });
+}
+
+test("a run that finished in time isn't a timeout because its caller was slow", async () => {
+  const spawnFn = ((_command, _args, options) =>
+    spawn(
+      process.execPath,
+      [
+        "-e",
+        'console.log(JSON.stringify({ type: "result", subtype: "success", result: "Done." }))',
+      ],
+      options,
+    )) as SpawnFn;
+  const input = {
+    messages: [{ role: "user" as const, content: "hi" }],
+    attachments: [],
+    signal: new AbortController().signal,
+    folder: tempFolder(),
+    session: {},
+  };
+  const backend = makeBackend({ id: "c", adapter: "claude-cli" });
+  const events = createCliAdapter(spawnFn, 4_000, 4_000)(backend, input);
+  let text = "";
+  for await (const event of events) {
+    if (event.type === "session") await sleep(5_000);
+    if (event.type === "text") text += event.text;
+  }
+  assert.equal(text, "Done.");
+});
+
+test("cancelling a CLI's own subcommand ends what it started, and doesn't wait for it", async () => {
+  const { script, pids } = fakeCli({ spawnOptions: { stdio: "inherit" } });
+  const controller = new AbortController();
+  const env = { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "" };
+  const result = runCli(process.execPath, ["-e", script], controller.signal, env).then(
+    () => "done",
+    () => "failed",
+  );
+  const { cli, command } = await pids();
+  controller.abort();
+  assert.equal(await soon(result), "failed");
+  await until(() => !alive(cli) && !alive(command), "both to end");
+});
+
+test("a subcommand whose CLI has gone is cancelled though a leftover holds stdout", async () => {
+  const { script, pids } = fakeCli({
+    cli: "setTimeout(() => process.exit(0), 500);",
+    spawnOptions: { stdio: "inherit", detached: true },
+  });
+  const controller = new AbortController();
+  const env = { PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "" };
+  const result = runCli(process.execPath, ["-e", script], controller.signal, env).then(
+    () => "done",
+    () => "failed",
+  );
+  const { cli } = await pids();
+  await until(() => !alive(cli), "the CLI to end");
+  await sleep(500); // Until Node has seen it too, after which a plain kill does nothing.
+  controller.abort();
+  assert.equal(await soon(result), "failed");
 });
 
 test("a run that succeeds leaves what its CLI started alone", posix, async () => {

@@ -59,6 +59,32 @@ export function writePrivateJson(name: string, content: unknown): PrivateFile {
   return { file, remove };
 }
 
+/** A folder writePrivateJson made for one run. */
+const RUN_FOLDER = /^model-backends-(?:mcp|settings|schema)-[A-Za-z0-9]{6}$/;
+
+/**
+ * Deletes files writePrivateJson made for a process that was killed before it could, since they
+ * can hold secrets. One made after `cutoff` may still be in use by another process.
+ */
+export function removeLeftoverJson(cutoff: number): void {
+  const temp = os.tmpdir();
+  let names: string[];
+  try {
+    names = readdirSync(temp);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const folder = path.join(temp, name);
+    if (!RUN_FOLDER.test(name) || inUse.has(folder) || !isPrivate(folder)) continue;
+    try {
+      if (lstatSync(folder).mtimeMs < cutoff) rmSync(folder, { recursive: true, force: true });
+    } catch {
+      // Already gone, or can't be deleted.
+    }
+  }
+}
+
 /**
  * Whether a folder is really there, rather than a link, and only this user can open it. Windows
  * gives Node no owner or mode to check, but there each user has a temp folder of their own.
