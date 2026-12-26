@@ -3,16 +3,25 @@ import { isLocalBackend } from "../local-servers.ts";
 import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, Attachment, GenerateInput, OutputEvent } from "../types.ts";
-import { errorFromEvent, errorFromFetch, errorFromStatus, readSse } from "./http.ts";
+import {
+  errorFromEvent,
+  errorFromFetch,
+  errorFromForbidden,
+  errorFromStatus,
+  readSse,
+} from "./http.ts";
 import type { StreamError } from "./http.ts";
+
+/** A part of a reply that Mistral's reasoning models send as a list, as they think and just after. */
+type ReplyPart = { type?: string; text?: unknown } | null;
 
 interface StreamChunk {
   choices?: {
-    delta?: { content?: string | null; refusal?: string | null };
+    delta?: { content?: string | ReplyPart[] | null; refusal?: string | null };
     finish_reason?: string | null;
   }[];
   usage?: ChunkUsage | null;
-  error?: StreamError;
+  error?: StreamError | string | null;
 }
 
 /**
@@ -29,6 +38,8 @@ interface ChunkUsage {
     cache_write_tokens?: number | null;
   } | null;
   completion_tokens_details?: { reasoning_tokens?: number | null } | null;
+  /** Sent by OpenRouter: see costOf. */
+  cost?: unknown;
 }
 
 /**
@@ -43,11 +54,23 @@ function outputTokensOf(usage: ChunkUsage): number {
   return separate ? output + reasoning : output;
 }
 
+/**
+ * What OpenRouter charged the account for the call, in US dollars. On a person's own provider key
+ * that is only its fee: the provider bills them the rest. Another host's `cost` may be in any unit.
+ * https://openrouter.ai/docs/cookbook/administration/usage-accounting.md
+ */
+function costOf({ cost }: ChunkUsage, baseUrl: string | undefined): number | undefined {
+  if (!baseUrl || !URL.canParse(baseUrl)) return undefined;
+  if (new URL(baseUrl).hostname !== "openrouter.ai") return undefined;
+  return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+}
+
 /** The counts the host gave. A detail it left out stays unset: unknown, not none. */
-function usageEvent(usage: ChunkUsage): OutputEvent {
+function usageEvent(usage: ChunkUsage, baseUrl: string | undefined): OutputEvent {
   const cached = usage.prompt_tokens_details?.cached_tokens;
   const written = usage.prompt_tokens_details?.cache_write_tokens;
   const reasoning = usage.completion_tokens_details?.reasoning_tokens;
+  const costUsd = costOf(usage, baseUrl);
   return {
     type: "usage",
     inputTokens: usage.prompt_tokens ?? 0,
@@ -55,6 +78,7 @@ function usageEvent(usage: ChunkUsage): OutputEvent {
     ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
     ...(typeof written === "number" ? { cacheWriteTokens: written } : {}),
     ...(typeof reasoning === "number" ? { reasoningTokens: reasoning } : {}),
+    ...(costUsd === undefined ? {} : { costUsd }),
   };
 }
 
@@ -66,6 +90,18 @@ function usageEvent(usage: ChunkUsage): OutputEvent {
  * https://docs.mistral.ai/api/endpoint/chat
  */
 const FAILED: readonly string[] = ["insufficient_system_resource", "aborted", "error"];
+
+/**
+ * The answer's text in a piece of a reply, without the thinking a list may also hold.
+ * https://docs.mistral.ai/capabilities/reasoning
+ */
+function textIn(content: string | ReplyPart[] | null | undefined): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (part?.type === "text" && typeof part.text === "string" ? part.text : ""))
+    .join("");
+}
 
 type ContentPart =
   { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
@@ -117,6 +153,27 @@ function outputLimit(baseUrl: string | undefined, limit: number | undefined) {
     : { max_tokens: limit };
 }
 
+/** The body, with `onChunk` shown each piece as it is read. */
+function watched(body: ReadableStream<Uint8Array>, onChunk: (chunk: Uint8Array) => void) {
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        onChunk(chunk);
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+}
+
+/** The error in a body that is one JSON object, if it has one. */
+function errorIn(body: string): StreamError | string | null | undefined {
+  try {
+    return (JSON.parse(body) as StreamChunk | null)?.error;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Works with any OpenAI-compatible host: DeepSeek, OpenRouter, Groq, Together and others, or a local server. */
 export const openaiAdapter: Adapter = async function* (backend, input) {
   const apiKey = backend.apiKey ?? (backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined);
@@ -158,17 +215,35 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       signal: input.signal,
     });
     if (!response.ok || !response.body) {
-      throw errorFromStatus(
-        response.status,
-        redactKeys(await response.text(), keys),
-        response.headers.get("retry-after"),
-      );
+      // Read whole, since an error keeps only the start of it.
+      const body = redactKeys(await response.text(), keys);
+      const error = response.status === 403 ? errorIn(body) : undefined;
+      const forbidden =
+        error && typeof error === "object" ? errorFromForbidden(error, keys) : undefined;
+      if (forbidden) throw forbidden;
+      throw errorFromStatus(response.status, body, response.headers.get("retry-after"));
     }
 
+    // A host may answer 200 with a JSON error in place of the stream. The type alone doesn't say
+    // so, since a stream can be mislabeled, so the body is kept until an event is found in it.
+    const isJson = /^application\/json\b/i.test(response.headers.get("content-type") ?? "");
+    let streaming = !isJson;
+    const start: Uint8Array[] = [];
+    const body = isJson
+      ? watched(response.body, (chunk) => {
+          if (!streaming) start.push(chunk);
+        })
+      : response.body;
+
     let refused = false;
+    let ended = false;
     let failure: string | undefined;
-    for await (const payload of readSse(response.body)) {
-      if (payload === "[DONE]") break;
+    for await (const payload of readSse(body)) {
+      streaming = true;
+      if (payload === "[DONE]") {
+        ended = true;
+        break;
+      }
       let chunk: StreamChunk;
       try {
         chunk = JSON.parse(payload) as StreamChunk;
@@ -177,19 +252,27 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       }
       if (chunk.error) throw errorFromEvent(chunk.error, keys);
       const choice = chunk.choices?.[0];
-      const { content: text, refusal } = choice?.delta ?? {};
+      const { content, refusal } = choice?.delta ?? {};
+      const text = textIn(content);
       const finishReason = choice?.finish_reason;
+      if (finishReason) ended = true;
       // Usage comes in a later chunk, so a refusal or failure waits for the end of the stream.
       if (refusal || finishReason === "content_filter") refused = true;
       if (finishReason && FAILED.includes(finishReason)) failure = finishReason;
       if (text) yield { type: "text", text };
-      if (chunk.usage) yield usageEvent(chunk.usage);
+      if (chunk.usage) yield usageEvent(chunk.usage, backend.baseUrl);
     }
+    const error = streaming ? undefined : errorIn(Buffer.concat(start).toString("utf8"));
+    if (error) throw errorFromEvent(error, keys);
     // A content filter stopped the reply, or OpenAI refused one with a schema, which it sends apart
     // from the reply.
     if (refused) throw new BackendError("refused", `${backend.label} declined this request`);
     if (failure) {
       throw new BackendError("unavailable", `${backend.label} stopped early: ${failure}`);
+    }
+    // A connection a host or proxy closes cleanly partway looks like the end of the reply.
+    if (!ended) {
+      throw new BackendError("unavailable", `${backend.label} ended its reply before it was done`);
     }
   } catch (error) {
     throw redactError(errorFromFetch(error, input.signal), keys);

@@ -25,11 +25,26 @@ interface UsageMetadata {
   thoughtsTokenCount?: number;
 }
 
+/** Google's error, in an HTTP reply or a stream event. https://cloud.google.com/apis/design/errors */
+interface GeminiError extends StreamError {
+  details?: unknown;
+}
+
+/** The fields read from an error's details, which are of several types. */
+interface ErrorDetail {
+  /** ErrorInfo's. */
+  reason?: unknown;
+  /** RetryInfo's, such as "36s" or "34.07s". */
+  retryDelay?: unknown;
+  /** QuotaFailure's. */
+  violations?: unknown;
+}
+
 interface StreamChunk {
   candidates?: { content?: { parts?: Part[] }; finishReason?: string }[];
   promptFeedback?: { blockReason?: string };
   usageMetadata?: UsageMetadata;
-  error?: StreamError;
+  error?: GeminiError;
 }
 
 /**
@@ -75,6 +90,50 @@ function buildContents({ messages, attachments }: GenerateInput): unknown[] {
   });
 }
 
+/** The error in an HTTP reply's body, if it has one. */
+function errorIn(body: string): GeminiError | undefined {
+  try {
+    return (JSON.parse(body) as { error?: GeminiError } | null)?.error;
+  } catch {
+    return undefined;
+  }
+}
+
+const objectsIn = (list: unknown): object[] =>
+  Array.isArray(list) ? list.filter((item) => typeof item === "object" && item !== null) : [];
+
+/**
+ * How long Gemini asks to wait after a 429, which it says in the body and not in a header. Unset
+ * when the limit lasts longer than that: a daily quota, one the plan sets to 0, or a spending cap.
+ */
+function retryDelayMs({ message, details: list }: GeminiError): number | undefined {
+  if (typeof message === "string" && /limit: 0(?!\.?\d)|spend(?:ing)? cap/i.test(message)) {
+    return undefined;
+  }
+  const details: ErrorDetail[] = objectsIn(list);
+  const quotas: { quotaId?: unknown }[] = details.flatMap((detail) => objectsIn(detail.violations));
+  if (quotas.some(({ quotaId }) => /PerDay|Daily/i.test(String(quotaId)))) return undefined;
+  for (const { retryDelay } of details) {
+    const seconds = typeof retryDelay === "string" && /^(\d+(?:\.\d+)?)s$/.exec(retryDelay)?.[1];
+    if (seconds) return Math.ceil(Number(seconds) * 1000);
+  }
+  return undefined;
+}
+
+/** The failure with what Google's details add to it. */
+function withDetails(failure: BackendError, error: GeminiError | undefined): BackendError {
+  if (!error) return failure;
+  if (failure.kind === "rate_limit" && failure.retryAfterMs === undefined) {
+    return new BackendError("rate_limit", failure.message, retryDelayMs(error));
+  }
+  // Gemini answers a wrong key with a 400, as it does a bad request.
+  const details: ErrorDetail[] = objectsIn(error.details);
+  if (failure.kind === "bad_request" && details.some((d) => d.reason === "API_KEY_INVALID")) {
+    return new BackendError("auth", failure.message);
+  }
+  return failure;
+}
+
 function parseChunk(payload: string): StreamChunk {
   try {
     return JSON.parse(payload) as StreamChunk;
@@ -109,18 +168,20 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
       signal: input.signal,
     });
     if (!response.ok || !response.body) {
-      throw errorFromStatus(
-        response.status,
-        redactKeys(await response.text(), keys),
-        response.headers.get("retry-after"),
+      // Read whole, since an error keeps only the start of it.
+      const body = redactKeys(await response.text(), keys);
+      throw withDetails(
+        errorFromStatus(response.status, body, response.headers.get("retry-after")),
+        errorIn(body),
       );
     }
 
     let usage: UsageMetadata = {};
     let first = true;
+    let ended = false;
     for await (const payload of readSse(response.body)) {
       const chunk = parseChunk(payload);
-      if (chunk.error) throw errorFromEvent(chunk.error, keys);
+      if (chunk.error) throw withDetails(errorFromEvent(chunk.error, keys), chunk.error);
       if (chunk.promptFeedback?.blockReason) {
         // A blocked prompt may come with token counts, but it isn't billed, so they aren't usage.
         throw new BackendError("refused", `Blocked by Gemini: ${chunk.promptFeedback.blockReason}`);
@@ -164,7 +225,10 @@ export const geminiAdapter: Adapter = async function* (backend, input) {
       }
       if (blocked) throw new BackendError("refused", `Blocked by Gemini: ${finishReason}`);
       if (failed) throw new BackendError("unavailable", `Gemini stopped early: ${finishReason}`);
+      if (finishReason) ended = true;
     }
+    // A connection closed cleanly partway looks like the end of the reply.
+    if (!ended) throw new BackendError("unavailable", "Gemini ended its reply before it was done");
   } catch (error) {
     throw redactError(errorFromFetch(error, input.signal), keys);
   }

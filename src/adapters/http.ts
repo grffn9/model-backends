@@ -18,6 +18,8 @@ export function kindOfStatus(status: number): FailureKind {
   return "bad_request";
 }
 
+const shorten = (detail: string): string => detail.replace(/\s+/g, " ").slice(0, 300);
+
 /**
  * The failure a provider's HTTP error stands for, with the first 300 characters of its reply. A
  * reply can quote the key, and a key cut in half no longer matches, so take it out first:
@@ -28,7 +30,7 @@ export function errorFromStatus(
   detail: string,
   retryAfter?: string | null,
 ): BackendError {
-  const message = `HTTP ${status}: ${detail.replace(/\s+/g, " ").slice(0, 300)}`;
+  const message = `HTTP ${status}: ${shorten(detail)}`;
   const kind = kindOfStatus(status);
   return new BackendError(
     kind,
@@ -44,7 +46,16 @@ export interface StreamError {
   type?: string | null;
   message?: string;
   /** Sent by OpenRouter. https://openrouter.ai/docs/api/reference/errors-and-debugging */
-  metadata?: { error_type?: string } | null;
+  metadata?: {
+    error_type?: unknown;
+    /** Why moderation flagged the prompt, which flagged_input beside it quotes. */
+    reasons?: unknown;
+    /** What a guardrail found in the prompt. */
+    patterns?: unknown;
+    /** The budget or limit that is spent, and when it resets: null for one that never does. */
+    limit_source?: unknown;
+    resets_at?: unknown;
+  } | null;
 }
 
 /**
@@ -69,19 +80,51 @@ function statusOf({ code, status, type }: StreamError): number | undefined {
   return named ?? ([code, type].some((name) => LIMIT_NAMES.includes(name)) ? 429 : undefined);
 }
 
-/** The failure an error event in a stream stands for, as errorFromStatus has it, without the keys. */
-export function errorFromEvent(
+/** The error's own message without the keys. Nothing else in it, since the rest may quote the prompt. */
+function messageOf({ message }: StreamError, keys: readonly (string | undefined)[]): string {
+  return redactKeys(typeof message === "string" ? message : "Stream error", keys);
+}
+
+/**
+ * What OpenRouter's 403 stands for when it isn't a rejected key: a declined prompt or reply, or a
+ * spent budget. Undefined for any other error.
+ * https://openrouter.ai/docs/api/reference/errors-and-debugging
+ */
+export function errorFromForbidden(
   error: StreamError,
   keys: readonly (string | undefined)[],
-): BackendError {
-  const message = typeof error.message === "string" ? error.message : "Stream error";
-  const detail = redactKeys(message, keys);
-  const reason = error.metadata?.error_type;
-  // OpenRouter gives these a 403, which would read as a rejected key.
-  if (reason === "content_policy_violation" || reason === "refusal") {
-    return new BackendError("refused", detail);
+): BackendError | undefined {
+  const { error_type, reasons, patterns, limit_source, resets_at } = error.metadata ?? {};
+  if (
+    error_type === "content_policy_violation" ||
+    error_type === "refusal" ||
+    Array.isArray(reasons) ||
+    Array.isArray(patterns)
+  ) {
+    return new BackendError("refused", shorten(messageOf(error, keys)));
   }
+  if (typeof limit_source === "string" && /_(?:budget|key_limit)$/.test(limit_source)) {
+    const resetsAt = typeof resets_at === "string" ? resets_at : undefined;
+    const message = shorten(messageOf(error, keys));
+    return new BackendError("rate_limit", message, parseRetryAfter(resetsAt));
+  }
+  return undefined;
+}
+
+/**
+ * The failure an error event in a stream stands for, as errorFromStatus has it, without the keys.
+ * Some hosts send only a message.
+ */
+export function errorFromEvent(
+  event: StreamError | string,
+  keys: readonly (string | undefined)[],
+): BackendError {
+  const error = typeof event === "string" ? { message: event } : event;
+  // Whatever its code, which may be missing here.
+  const forbidden = errorFromForbidden(error, keys);
+  if (forbidden) return forbidden;
   const status = statusOf(error);
+  const detail = messageOf(error, keys);
   return status ? errorFromStatus(status, detail) : new BackendError("unavailable", detail);
 }
 

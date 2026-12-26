@@ -1038,8 +1038,10 @@ test("an error event in a stream has the kind its status would have", async () =
     "unavailable",
   );
   for (const error_type of ["content_policy_violation", "refusal"]) {
-    const error = { code: 403, message, metadata: { error_type } };
-    assert.equal(await kindOf(openaiAdapter, openai, error), "refused", error_type);
+    for (const code of [403, undefined]) {
+      const error = { code, message, metadata: { error_type } };
+      assert.equal(await kindOf(openaiAdapter, openai, error), "refused", error_type);
+    }
   }
 });
 
@@ -1093,6 +1095,98 @@ test("an OpenAI-compatible stop, length limit or unknown finish reason ends an a
     assert.equal(textOf(events), "Hello", reason);
     assert.deepEqual(usageOf(events), [{ type: "usage", inputTokens: 3, outputTokens: 2 }]);
   }
+});
+
+test("a stream that ends before its end marker is unavailable, not a finished answer", async () => {
+  process.env.TEST_KEY = "key";
+  const openai = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const openaiChunk = (finish_reason?: string | null) =>
+    JSON.stringify({ choices: [{ delta: { content: "Hel" }, finish_reason }] });
+  const cutOff: [Adapter, Backend, string[], string][] = [
+    [openaiAdapter, openai, [openaiChunk()], "Hel"],
+    [openaiAdapter, openai, [openaiChunk(null), openaiChunk("")], "HelHel"],
+    [openaiAdapter, openai, [], ""],
+    [geminiAdapter, geminiBackend, [geminiChunk("Hel")], "Hel"],
+    [geminiAdapter, geminiBackend, [], ""],
+  ];
+  for (const [adapter, backend, lines, text] of cutOff) {
+    globalThis.fetch = (async () => sseResponse(lines)) as unknown as typeof fetch;
+    const events = await drainFailing(
+      adapter,
+      backend,
+      "unavailable",
+      input(),
+      /before it was done/,
+    );
+    assert.equal(textOf(events), text);
+  }
+  // Either marker is enough on an OpenAI-compatible host.
+  for (const lines of [[openaiChunk("stop")], [openaiChunk(), "[DONE]"]]) {
+    globalThis.fetch = (async () => sseResponse(lines)) as unknown as typeof fetch;
+    assert.equal(textOf(await drain(openaiAdapter, openai)), "Hel");
+  }
+  // A refusal stays one, though the stream was cut off after it.
+  globalThis.fetch = (async () =>
+    sseResponse(['{"choices":[{"delta":{"refusal":"No."}}]}'])) as unknown as typeof fetch;
+  await drainFailing(openaiAdapter, openai, "refused");
+});
+
+test("an OpenAI-compatible JSON error sent with a 200 fails as its own status would", async () => {
+  process.env.TEST_KEY = "sk-json-secret";
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const answer = (body: string, type = "application/json; charset=utf-8") => {
+    globalThis.fetch = (async () =>
+      new Response(body, { headers: { "content-type": type } })) as unknown as typeof fetch;
+  };
+  const cases: [unknown, FailureKind, RegExp][] = [
+    [{ code: 429, message: "slow down" }, "rate_limit", /slow down/],
+    [{ code: 401, message: "no user for sk-json-secret" }, "auth", /no user for \[key\]/],
+    [{ message: "overloaded" }, "unavailable", /^overloaded$/],
+    ["model is loading for sk-json-secret", "unavailable", /^model is loading for \[key\]$/],
+  ];
+  for (const [error, kind, message] of cases) {
+    for (const indent of [0, 2]) {
+      answer(JSON.stringify({ error }, null, indent));
+      assert.deepEqual(await drainFailing(openaiAdapter, backend, kind, input(), message), []);
+    }
+  }
+  // A stream's own error event may be a plain string too.
+  answer('data: {"error":"model crashed"}\n\n', "text/event-stream");
+  await drainFailing(openaiAdapter, backend, "unavailable", input(), /^model crashed$/);
+  // JSON with no error isn't an answer either.
+  for (const body of ["", "{", "null", "{}", '{"error":null}']) {
+    answer(body);
+    await drainFailing(openaiAdapter, backend, "unavailable", input(), /before it was done/);
+  }
+  // A stream sent under the wrong type is still read as one.
+  answer(
+    openaiReply("Hello", "stop")
+      .map((line) => `data: ${line}\n\n`)
+      .join(""),
+  );
+  assert.equal(textOf(await drain(openaiAdapter, backend)), "Hello");
+});
+
+test("a reply sent in parts streams its text and leaves out its thinking", async () => {
+  process.env.TEST_KEY = "key";
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const chunk = (content: unknown) => JSON.stringify({ choices: [{ delta: { content } }] });
+  const thinking = { type: "thinking", thinking: [{ type: "text", text: "Hmm" }] };
+  const text = (value: unknown) => ({ type: "text", text: value });
+  // As Mistral's reasoning models send it: thinking, then both, then plain strings.
+  globalThis.fetch = (async () =>
+    sseResponse([
+      chunk([thinking]),
+      chunk([thinking, text("Hel"), text("lo")]),
+      chunk([]),
+      chunk([null, text(null), { type: "reference", text: "[1]" }]),
+      chunk(" there"),
+      "[DONE]",
+    ])) as unknown as typeof fetch;
+  assert.deepEqual(await drain(openaiAdapter, backend), [
+    { type: "text", text: "Hello" },
+    { type: "text", text: " there" },
+  ]);
 });
 
 test("OpenAI-compatible adapter streams text and usage", async () => {
@@ -1185,9 +1279,40 @@ test("OpenAI-compatible usage has the reasoning its host reports, counted once i
   }
 });
 
+test("OpenRouter usage has the cost it charged, and no other host's does", async () => {
+  process.env.TEST_KEY = "key";
+  const usageFor = async (baseUrl: string, extra: Record<string, unknown>) => {
+    const usage = { prompt_tokens: 3, completion_tokens: 2, ...extra };
+    recordBodies(() => sseResponse([JSON.stringify({ choices: [], usage }), "[DONE]"]));
+    const backend = makeBackend({ id: "r", baseUrl, apiKeyEnv: "TEST_KEY" });
+    return usageOf(await drain(openaiAdapter, backend));
+  };
+  const counts = { type: "usage", inputTokens: 3, outputTokens: 2 };
+  const openrouter = "https://openrouter.ai/api/v1";
+  assert.deepEqual(await usageFor(openrouter, { cost: 0.0125 }), [{ ...counts, costUsd: 0.0125 }]);
+  // A reported 0 is a cost, while a missing one is unknown.
+  assert.deepEqual(await usageFor(openrouter, { cost: 0 }), [{ ...counts, costUsd: 0 }]);
+  for (const cost of [undefined, null, -1, "0.5"]) {
+    assert.deepEqual(await usageFor(openrouter, { cost }), [counts], String(cost));
+  }
+  // On a person's own provider key the cost is OpenRouter's fee, without what the provider charges.
+  const byok = { cost: 0.001, is_byok: true, cost_details: { upstream_inference_cost: 0.02 } };
+  assert.deepEqual(await usageFor(openrouter, byok), [{ ...counts, costUsd: 0.001 }]);
+  // Another host's cost may be in any unit.
+  for (const url of [
+    "https://example.test/v1",
+    "https://openrouter.ai.example.test/v1",
+    "https://example.test/openrouter.ai",
+  ]) {
+    assert.deepEqual(await usageFor(url, { cost: 0.0125 }), [counts], url);
+  }
+});
+
 test("OpenAI-compatible adapter sends reasoning_effort only when there is one", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
+  const bodies = recordBodies(() =>
+    sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}', "[DONE]"]),
+  );
   const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
   await drain(openaiAdapter, backend, input({ effort: "max" }));
   await drain(openaiAdapter, backend);
@@ -1197,7 +1322,9 @@ test("OpenAI-compatible adapter sends reasoning_effort only when there is one", 
 
 test("OpenAI-compatible adapter sends images and text files with the last message, in order", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
+  const bodies = recordBodies(() =>
+    sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}', "[DONE]"]),
+  );
   const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
   const earlier = [
     { role: "user" as const, content: "hi" },
@@ -1252,7 +1379,9 @@ test("OpenAI-compatible adapter makes no request with an attachment it can't sen
 
 test("OpenAI-compatible adapter asks for a strict JSON schema only when given one", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"{}"}}]}']));
+  const bodies = recordBodies(() =>
+    sseResponse(['{"choices":[{"delta":{"content":"{}"}}]}', "[DONE]"]),
+  );
   const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
   await drain(openaiAdapter, backend, input({ replySchema: REPLY_SCHEMA }));
   await drain(openaiAdapter, backend);
@@ -1280,9 +1409,7 @@ test("a refusal in place of a structured reply is a refusal, not an empty answer
 
 test("Gemini adapter sends the effort as a thinking level", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() =>
-    sseResponse([JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] })]),
-  );
+  const bodies = recordBodies(() => sseResponse([geminiChunk("ok", undefined, "STOP")]));
   const backend = makeBackend({ id: "g", adapter: "gemini", apiKeyEnv: "TEST_KEY" });
   await drain(geminiAdapter, backend, input({ effort: "minimal" }));
   await drain(geminiAdapter, backend);
@@ -1350,7 +1477,7 @@ test("OpenAI-compatible adapter sends no key to a local server without one, and 
   const sent: RequestInit[] = [];
   globalThis.fetch = (async (_url: string, init: RequestInit) => {
     sent.push(init);
-    return sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']);
+    return sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}', "[DONE]"]);
   }) as typeof fetch;
   const local = makeBackend({ id: "l", baseUrl: "http://localhost:11434/v1" });
   assert.equal(textOf(await drain(openaiAdapter, local)), "ok");
@@ -1361,6 +1488,67 @@ test("OpenAI-compatible adapter sends no key to a local server without one, and 
   await drainFailing(openaiAdapter, { ...local, apiKeyEnv: "TEST_KEY" }, "auth");
   await drainFailing(openaiAdapter, { ...local, baseUrl: "https://example.test" }, "auth");
   assert.equal(sent.length, 1);
+});
+
+test("an OpenRouter 403 is a rejected key only when nothing else explains it", async () => {
+  process.env.TEST_KEY = "sk-router-secret";
+  const backend = makeBackend({ id: "r", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  // The key straddles the 300 characters an error keeps, so it must go before the cut.
+  const message = `Not allowed. ${"x".repeat(282)}sk-router-secret`;
+  const flagged = { flagged_input: "my private prompt", provider_name: "P", model_slug: "m" };
+  const failureOf = async (metadata: unknown, inStream: boolean) => {
+    const body = JSON.stringify({ error: { code: 403, message, metadata } });
+    globalThis.fetch = (async () =>
+      inStream
+        ? sseResponse([body])
+        : new Response(body, { status: 403 })) as unknown as typeof fetch;
+    let failure: BackendError | undefined;
+    await assert.rejects(drain(openaiAdapter, backend), (error: BackendError) => {
+      failure = error;
+      return true;
+    });
+    assert.ok(failure);
+    assert.doesNotMatch(failure.message, /sk-r/);
+    return failure;
+  };
+  for (const inStream of [false, true]) {
+    for (const metadata of [
+      { reasons: ["violence"], ...flagged },
+      { patterns: ["ssn"], ...flagged },
+      { error_type: "content_policy_violation", raw: "my private prompt" },
+      { error_type: "refusal", raw: "my private prompt" },
+    ]) {
+      const failure = await failureOf(metadata, inStream);
+      assert.equal(failure.kind, "refused", JSON.stringify(metadata));
+      assert.match(failure.message, /Not allowed/);
+      assert.doesNotMatch(failure.message, /private/);
+    }
+    for (const limit_source of [
+      "openrouter_guardrail_budget",
+      "openrouter_workspace_budget",
+      "openrouter_key_limit",
+    ]) {
+      const resets_at = new Date(Date.now() + 3_600_000).toISOString();
+      const failure = await failureOf({ limit_source, resets_at }, inStream);
+      assert.equal(failure.kind, "rate_limit", limit_source);
+      const pause = failure.retryAfterMs ?? 0;
+      assert.ok(pause > 3_500_000 && pause <= 3_600_000, String(pause));
+      // A lifetime budget never resets.
+      const lifetime = await failureOf({ limit_source, resets_at: null }, inStream);
+      assert.equal(lifetime.kind, "rate_limit");
+      assert.equal(lifetime.retryAfterMs, undefined);
+    }
+    for (const metadata of [
+      undefined,
+      null,
+      {},
+      { error_type: "permission_denied" },
+      { reasons: "none", limit_source: "something_else" },
+    ]) {
+      const failure = await failureOf(metadata, inStream);
+      assert.equal(failure.kind, "auth", JSON.stringify(metadata));
+    }
+  }
 });
 
 test("OpenAI-compatible adapter maps an auth failure", async () => {
@@ -1390,6 +1578,7 @@ test("Gemini adapter sends attachments and returns images", async () => {
                 { inlineData: { mimeType: "image/png", data: "AAAA" } },
               ],
             },
+            finishReason: "STOP",
           },
         ],
         usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 5, thoughtsTokenCount: 6 },
@@ -1502,10 +1691,11 @@ test("Gemini usage has the cached input it reports, out of the input tokens", as
     ],
   );
   // A reported 0 is a count, while a missing one is unknown.
-  assert.deepEqual(await usageFor(geminiChunk("Hi", { ...reported, cachedContentTokenCount: 0 })), [
-    { ...counts, cachedInputTokens: 0 },
-  ]);
-  assert.deepEqual(await usageFor(geminiChunk("Hi", reported)), [counts]);
+  assert.deepEqual(
+    await usageFor(geminiChunk("Hi", { ...reported, cachedContentTokenCount: 0 }, "STOP")),
+    [{ ...counts, cachedInputTokens: 0 }],
+  );
+  assert.deepEqual(await usageFor(geminiChunk("Hi", reported, "STOP")), [counts]);
 });
 
 test("a Gemini safety stop reports the cached part of the prompt it is billed for", async () => {
@@ -1619,6 +1809,104 @@ test("a prompt Gemini blocks is not billed, so its token counts are not usage", 
       }),
     ])) as unknown as typeof fetch;
   assert.deepEqual(await drainFailing(geminiAdapter, geminiBackend, "refused"), []);
+});
+
+/** The error Gemini answers a call with, or sends in a stream. */
+const geminiError = (code: number, message: string, details: unknown[]) =>
+  JSON.stringify({ error: { code, message, status: "RESOURCE_EXHAUSTED", details } }, null, 2);
+
+const retryInfo = (retryDelay: unknown) => ({
+  "@type": "type.googleapis.com/google.rpc.RetryInfo",
+  retryDelay,
+});
+
+const quotaFailure = (...quotaIds: string[]) => ({
+  "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+  violations: quotaIds.map((quotaId) => ({ quotaId })),
+});
+
+/** Runs Gemini against this error, and returns the failure. */
+async function geminiFailure(status: number, body: string, headers: Record<string, string> = {}) {
+  process.env.TEST_KEY = "key";
+  globalThis.fetch = (async () =>
+    new Response(body, { status, headers })) as unknown as typeof fetch;
+  let failure: BackendError | undefined;
+  await assert.rejects(drain(geminiAdapter, geminiBackend), (error: BackendError) => {
+    failure = error;
+    return true;
+  });
+  assert.ok(failure);
+  return failure;
+}
+
+test("a Gemini 429 pauses for the retry delay in its body", async () => {
+  // Long enough that the details come after the part of the body an error keeps.
+  const message = `You exceeded your current quota. ${"x".repeat(400)}`;
+  const perMinute = quotaFailure("GenerateRequestsPerMinutePerProjectPerModel-FreeTier");
+  const pause = async (text: string, details: unknown[], headers?: Record<string, string>) => {
+    const failure = await geminiFailure(429, geminiError(429, text, details), headers);
+    assert.equal(failure.kind, "rate_limit");
+    return failure.retryAfterMs;
+  };
+  assert.equal(await pause(message, [perMinute, retryInfo("36s")]), 36_000);
+  assert.equal(await pause(message, [retryInfo("34.07s")]), 34_070);
+  assert.equal(await pause("limit: 0.5, limit: 05", [retryInfo("36s")]), 36_000);
+  // The header wins.
+  assert.equal(await pause(message, [retryInfo("36s")], { "retry-after": "5" }), 5000);
+  // A limit that lasts longer than its delay says is left to the caller's own pause.
+  for (const quotaId of ["GenerateRequestsPerDayPerProjectPerModel-FreeTier", "DailyTokens"]) {
+    const details = [quotaFailure("PerMinute", quotaId), retryInfo("36s")];
+    assert.equal(await pause(message, details), undefined, quotaId);
+  }
+  for (const text of [
+    `${message}\n* Quota exceeded for metric: requests, limit: 0, model: x`,
+    "Your project has exceeded its monthly spending cap.",
+  ]) {
+    assert.equal(await pause(text, [perMinute, retryInfo("36s")]), undefined, text);
+  }
+  for (const bad of [retryInfo("soon"), retryInfo(36), retryInfo(undefined), null, "36s"]) {
+    assert.equal(await pause(message, [bad]), undefined, JSON.stringify(bad));
+  }
+  for (const body of ["", "not JSON", "null", '{"error":"x"}', '{"error":{"details":{}}}']) {
+    assert.equal((await geminiFailure(429, body)).retryAfterMs, undefined, body);
+  }
+
+  // The same error can come in a stream.
+  const event = JSON.stringify(JSON.parse(geminiError(429, message, [retryInfo("36s")])));
+  const failure = await geminiFailure(200, `data: ${event}\n\n`);
+  assert.equal(failure.kind, "rate_limit");
+  assert.equal(failure.retryAfterMs, 36_000);
+});
+
+test("a Gemini 400 is a rejected key only when its details say so", async () => {
+  const reason = (name: string) => ({
+    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+    reason: name,
+    domain: "googleapis.com",
+  });
+  const kindOf = async (status: number, message: string, details: unknown[]) =>
+    (await geminiFailure(status, geminiError(status, message, details))).kind;
+  const message = "API key not valid. Please pass a valid API key.";
+  assert.equal(await kindOf(400, message, [null, reason("API_KEY_INVALID")]), "auth");
+  assert.equal(await kindOf(400, message, []), "bad_request");
+  assert.equal(await kindOf(400, "API_KEY_INVALID", [reason("OTHER")]), "bad_request");
+  assert.equal(await kindOf(503, message, [reason("API_KEY_INVALID")]), "unavailable");
+});
+
+test("a key Gemini rejects isn't in the error, however the reply quotes it", async () => {
+  process.env.TEST_KEY = "AIza-made-up-key-123";
+  // The key straddles the 300 characters an error keeps.
+  for (const lead of ["", "x".repeat(240)]) {
+    const body = geminiError(400, `${lead} API key not valid: AIza-made-up-key-123`, [
+      { reason: "API_KEY_INVALID", metadata: { key: "AIza-made-up-key-123" } },
+    ]);
+    globalThis.fetch = (async () => new Response(body, { status: 400 })) as unknown as typeof fetch;
+    await assert.rejects(drain(geminiAdapter, geminiBackend), (error: BackendError) => {
+      assert.equal(error.kind, "auth");
+      assert.doesNotMatch(error.message, /AIza/);
+      return true;
+    });
+  }
 });
 
 const claudeSse = (events: ({ type: string } & Record<string, unknown>)[]): string =>
@@ -1901,6 +2189,141 @@ test("a Claude refusal reports the tokens it is billed for", async () => {
   assert.deepEqual(await refuse("bio", ""), { type: "usage", inputTokens: 412, outputTokens: 0 });
   assert.deepEqual(await refuse("cyber", ""), { type: "usage", inputTokens: 0, outputTokens: 0 });
   assert.deepEqual(await refuse(null, ""), { type: "usage", inputTokens: 0, outputTokens: 0 });
+});
+
+/** One attempt in a Claude reply's usage.iterations. */
+const claudeAttempt = (type: string, input: number, output: number, read = 0, write = 0) => ({
+  type,
+  model: "m",
+  input_tokens: input,
+  output_tokens: output,
+  cache_read_input_tokens: read,
+  cache_creation_input_tokens: write,
+});
+
+/** The block that marks where a model declined and the next took over. */
+const claudeHandover = (category: string | null) => [
+  {
+    type: "content_block_start",
+    index: 0,
+    content_block: {
+      type: "fallback",
+      from: { model: "a" },
+      to: { model: "b" },
+      trigger: { type: "refusal", category },
+    },
+  },
+  { type: "content_block_stop", index: 0 },
+];
+
+/** Numbers the blocks of a Claude stream in order. */
+function claudeBlocks(...blocks: Record<string, unknown>[][]) {
+  return blocks.flatMap((events, index) =>
+    events.map((event) => ({ ...event, type: String(event.type), index })),
+  );
+}
+
+test("Claude usage counts each attempt that is billed after a refusal fallback", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const usageFor = async (
+    blocks: Record<string, unknown>[][],
+    iterations: unknown,
+    details?: unknown,
+  ) => {
+    fakeClaudeApi(
+      200,
+      [],
+      claudeSse([
+        claudeStart({ input_tokens: 412, output_tokens: 1 }),
+        ...claudeBlocks(...blocks),
+        {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: { output_tokens: 264, iterations, output_tokens_details: details },
+        },
+        { type: "message_stop" },
+      ]),
+    );
+    return usageOf(await drain(anthropicAdapter, claudeBackend)).at(-1);
+  };
+  const usage = (inputTokens: number, outputTokens: number, cached = 0, written = 0) => ({
+    type: "usage",
+    inputTokens,
+    outputTokens,
+    cachedInputTokens: cached,
+    cacheWriteTokens: written,
+  });
+  const answer = claudeText("Hi");
+  const served = claudeAttempt("fallback_message", 412, 264, 10, 5);
+  const declined = claudeAttempt("message", 535, 0, 20, 7);
+
+  // Declined before any output: billed in some categories only.
+  assert.deepEqual(
+    await usageFor([claudeHandover("bio"), answer], [declined, served]),
+    usage(535 + 27 + 412 + 15, 264, 30, 12),
+  );
+  for (const category of ["cyber", null]) {
+    assert.deepEqual(
+      await usageFor([claudeHandover(category), answer], [declined, served]),
+      usage(412 + 15, 264, 10, 5),
+    );
+  }
+  // Declined partway: billed in any category, output included.
+  const partway = [claudeAttempt("message", 535, 40), served];
+  const cutOff = [claudeText("Par"), claudeHandover("cyber"), answer];
+  assert.deepEqual(await usageFor(cutOff, partway), usage(535 + 412 + 15, 304, 10, 5));
+  // Each attempt goes by its own category.
+  assert.deepEqual(
+    await usageFor(
+      [claudeHandover("cyber"), claudeHandover("bio"), answer],
+      [claudeAttempt("message", 1000, 0), declined, served],
+    ),
+    usage(535 + 27 + 412 + 15, 264, 30, 12),
+  );
+  // Thinking is reported for the last attempt alone, so with output from another it isn't known.
+  const thinking = { thinking_tokens: 100 };
+  assert.deepEqual(await usageFor([claudeHandover("bio"), answer], [declined, served], thinking), {
+    ...usage(535 + 27 + 412 + 15, 264, 30, 12),
+    reasoningTokens: 100,
+  });
+  assert.deepEqual(await usageFor(cutOff, partway, thinking), usage(962, 304, 10, 5));
+  // Without the attempts, or with ones that can't be matched to the refusals, the reply's own
+  // counts stand.
+  const own = { type: "usage", inputTokens: 412, outputTokens: 264 };
+  for (const iterations of [null, undefined, [], [served]]) {
+    assert.deepEqual(await usageFor([claudeHandover("bio"), answer], iterations), own);
+  }
+  assert.deepEqual(await usageFor([answer], [served]), own);
+});
+
+test("Claude usage leaves out unbilled refusals when every model declines", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const refuse = async (first: string, last: string, text: string, iterations: unknown) => {
+    const [delta, stop] = claudeRefusal(last, { output_tokens: text ? 7 : 0 });
+    fakeClaudeApi(
+      200,
+      [],
+      claudeSse([
+        claudeStart({ input_tokens: 412, output_tokens: 0 }),
+        ...claudeBlocks(claudeHandover(first), ...(text ? [claudeText(text)] : [])),
+        { ...delta!, usage: { output_tokens: text ? 7 : 0, iterations } },
+        stop!,
+      ]),
+    );
+    const usage = usageOf(await drainFailing(anthropicAdapter, claudeBackend, "refused")).at(-1);
+    return usage && [usage.inputTokens, usage.outputTokens];
+  };
+  const attempts = (output: number) => [
+    claudeAttempt("message", 535, 0),
+    claudeAttempt("fallback_message", 412, output),
+  ];
+  assert.deepEqual(await refuse("cyber", "cyber", "", null), [0, 0]);
+  assert.deepEqual(await refuse("cyber", "bio", "", null), [412, 0]);
+  assert.deepEqual(await refuse("cyber", "cyber", "Hi", null), [412, 7]);
+  assert.deepEqual(await refuse("cyber", "cyber", "", attempts(0)), [0, 0]);
+  assert.deepEqual(await refuse("bio", "cyber", "", attempts(0)), [535, 0]);
+  assert.deepEqual(await refuse("cyber", "bio", "", attempts(0)), [412, 0]);
+  assert.deepEqual(await refuse("bio", "cyber", "Hi", attempts(7)), [947, 7]);
 });
 
 test("Claude adapter asks for a refusal fallback on the models that have one", async () => {
@@ -2280,7 +2703,9 @@ test("defaultAdapters takes an app's own adapter, to add or to replace one", () 
 
 test("custom instructions go to OpenAI-compatible APIs as a system message", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() => sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}']));
+  const bodies = recordBodies(() =>
+    sseResponse(['{"choices":[{"delta":{"content":"ok"}}]}', "[DONE]"]),
+  );
   const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
   await drain(openaiAdapter, backend, input({ instructions: "Answer in French." }));
   await drain(openaiAdapter, backend);
@@ -2294,9 +2719,7 @@ test("custom instructions go to OpenAI-compatible APIs as a system message", asy
 
 test("custom instructions go to Gemini as its system instruction", async () => {
   process.env.TEST_KEY = "key";
-  const bodies = recordBodies(() =>
-    sseResponse([JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] })]),
-  );
+  const bodies = recordBodies(() => sseResponse([geminiChunk("ok", undefined, "STOP")]));
   const backend = makeBackend({ id: "g", adapter: "gemini", apiKeyEnv: "TEST_KEY" });
   await drain(geminiAdapter, backend, input({ instructions: "Answer in French." }));
   await drain(geminiAdapter, backend);
