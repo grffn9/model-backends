@@ -12,7 +12,7 @@ interface StreamChunk {
     finish_reason?: string | null;
   }[];
   usage?: ChunkUsage | null;
-  error?: StreamError;
+  error?: StreamError | string | null;
 }
 
 /**
@@ -117,6 +117,27 @@ function outputLimit(baseUrl: string | undefined, limit: number | undefined) {
     : { max_tokens: limit };
 }
 
+/** The body, with `onChunk` shown each piece as it is read. */
+function watched(body: ReadableStream<Uint8Array>, onChunk: (chunk: Uint8Array) => void) {
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        onChunk(chunk);
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+}
+
+/** The error in a body that is one JSON object, if it has one. */
+function errorIn(body: string): StreamError | string | null | undefined {
+  try {
+    return (JSON.parse(body) as StreamChunk | null)?.error;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Works with any OpenAI-compatible host: DeepSeek, OpenRouter, Groq, Together and others, or a local server. */
 export const openaiAdapter: Adapter = async function* (backend, input) {
   const apiKey = backend.apiKey ?? (backend.apiKeyEnv ? process.env[backend.apiKeyEnv] : undefined);
@@ -165,10 +186,22 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       );
     }
 
+    // A host may answer 200 with a JSON error in place of the stream. The type alone doesn't say
+    // so, since a stream can be mislabeled, so the body is kept until an event is found in it.
+    const isJson = /^application\/json\b/i.test(response.headers.get("content-type") ?? "");
+    let streaming = !isJson;
+    const start: Uint8Array[] = [];
+    const body = isJson
+      ? watched(response.body, (chunk) => {
+          if (!streaming) start.push(chunk);
+        })
+      : response.body;
+
     let refused = false;
     let ended = false;
     let failure: string | undefined;
-    for await (const payload of readSse(response.body)) {
+    for await (const payload of readSse(body)) {
+      streaming = true;
       if (payload === "[DONE]") {
         ended = true;
         break;
@@ -190,6 +223,8 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       if (text) yield { type: "text", text };
       if (chunk.usage) yield usageEvent(chunk.usage);
     }
+    const error = streaming ? undefined : errorIn(Buffer.concat(start).toString("utf8"));
+    if (error) throw errorFromEvent(error, keys);
     // A content filter stopped the reply, or OpenAI refused one with a schema, which it sends apart
     // from the reply.
     if (refused) throw new BackendError("refused", `${backend.label} declined this request`);

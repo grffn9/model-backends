@@ -1129,6 +1129,42 @@ test("a stream that ends before its end marker is unavailable, not a finished an
   await drainFailing(openaiAdapter, openai, "refused");
 });
 
+test("an OpenAI-compatible JSON error sent with a 200 fails as its own status would", async () => {
+  process.env.TEST_KEY = "sk-json-secret";
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const answer = (body: string, type = "application/json; charset=utf-8") => {
+    globalThis.fetch = (async () =>
+      new Response(body, { headers: { "content-type": type } })) as unknown as typeof fetch;
+  };
+  const cases: [unknown, FailureKind, RegExp][] = [
+    [{ code: 429, message: "slow down" }, "rate_limit", /slow down/],
+    [{ code: 401, message: "no user for sk-json-secret" }, "auth", /no user for \[key\]/],
+    [{ message: "overloaded" }, "unavailable", /^overloaded$/],
+    ["model is loading for sk-json-secret", "unavailable", /^model is loading for \[key\]$/],
+  ];
+  for (const [error, kind, message] of cases) {
+    for (const indent of [0, 2]) {
+      answer(JSON.stringify({ error }, null, indent));
+      assert.deepEqual(await drainFailing(openaiAdapter, backend, kind, input(), message), []);
+    }
+  }
+  // A stream's own error event may be a plain string too.
+  answer('data: {"error":"model crashed"}\n\n', "text/event-stream");
+  await drainFailing(openaiAdapter, backend, "unavailable", input(), /^model crashed$/);
+  // JSON with no error isn't an answer either.
+  for (const body of ["", "{", "null", "{}", '{"error":null}']) {
+    answer(body);
+    await drainFailing(openaiAdapter, backend, "unavailable", input(), /before it was done/);
+  }
+  // A stream sent under the wrong type is still read as one.
+  answer(
+    openaiReply("Hello", "stop")
+      .map((line) => `data: ${line}\n\n`)
+      .join(""),
+  );
+  assert.equal(textOf(await drain(openaiAdapter, backend)), "Hello");
+});
+
 test("OpenAI-compatible adapter streams text and usage", async () => {
   process.env.TEST_KEY = "key";
   let sent: { url: string; auth: string | null; body: Record<string, unknown> } | undefined;

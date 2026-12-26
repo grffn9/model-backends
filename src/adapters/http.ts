@@ -69,11 +69,15 @@ function statusOf({ code, status, type }: StreamError): number | undefined {
   return named ?? ([code, type].some((name) => LIMIT_NAMES.includes(name)) ? 429 : undefined);
 }
 
-/** The failure an error event in a stream stands for, as errorFromStatus has it, without the keys. */
+/**
+ * The failure an error event in a stream stands for, as errorFromStatus has it, without the keys.
+ * Some hosts send only a message.
+ */
 export function errorFromEvent(
-  error: StreamError,
+  event: StreamError | string,
   keys: readonly (string | undefined)[],
 ): BackendError {
+  const error = typeof event === "string" ? { message: event } : event;
   const message = typeof error.message === "string" ? error.message : "Stream error";
   const detail = redactKeys(message, keys);
   const reason = error.metadata?.error_type;
