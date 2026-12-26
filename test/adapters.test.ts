@@ -1893,6 +1893,22 @@ test("a Gemini 400 is a rejected key only when its details say so", async () => 
   assert.equal(await kindOf(503, message, [reason("API_KEY_INVALID")]), "unavailable");
 });
 
+test("a key Gemini rejects isn't in the error, however the reply quotes it", async () => {
+  process.env.TEST_KEY = "AIza-made-up-key-123";
+  // The key straddles the 300 characters an error keeps.
+  for (const lead of ["", "x".repeat(240)]) {
+    const body = geminiError(400, `${lead} API key not valid: AIza-made-up-key-123`, [
+      { reason: "API_KEY_INVALID", metadata: { key: "AIza-made-up-key-123" } },
+    ]);
+    globalThis.fetch = (async () => new Response(body, { status: 400 })) as unknown as typeof fetch;
+    await assert.rejects(drain(geminiAdapter, geminiBackend), (error: BackendError) => {
+      assert.equal(error.kind, "auth");
+      assert.doesNotMatch(error.message, /AIza/);
+      return true;
+    });
+  }
+});
+
 const claudeSse = (events: ({ type: string } & Record<string, unknown>)[]): string =>
   events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
 
