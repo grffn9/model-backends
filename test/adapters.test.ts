@@ -1279,6 +1279,35 @@ test("OpenAI-compatible usage has the reasoning its host reports, counted once i
   }
 });
 
+test("OpenRouter usage has the cost it charged, and no other host's does", async () => {
+  process.env.TEST_KEY = "key";
+  const usageFor = async (baseUrl: string, extra: Record<string, unknown>) => {
+    const usage = { prompt_tokens: 3, completion_tokens: 2, ...extra };
+    recordBodies(() => sseResponse([JSON.stringify({ choices: [], usage }), "[DONE]"]));
+    const backend = makeBackend({ id: "r", baseUrl, apiKeyEnv: "TEST_KEY" });
+    return usageOf(await drain(openaiAdapter, backend));
+  };
+  const counts = { type: "usage", inputTokens: 3, outputTokens: 2 };
+  const openrouter = "https://openrouter.ai/api/v1";
+  assert.deepEqual(await usageFor(openrouter, { cost: 0.0125 }), [{ ...counts, costUsd: 0.0125 }]);
+  // A reported 0 is a cost, while a missing one is unknown.
+  assert.deepEqual(await usageFor(openrouter, { cost: 0 }), [{ ...counts, costUsd: 0 }]);
+  for (const cost of [undefined, null, -1, "0.5"]) {
+    assert.deepEqual(await usageFor(openrouter, { cost }), [counts], String(cost));
+  }
+  // On a person's own provider key the cost is OpenRouter's fee, without what the provider charges.
+  const byok = { cost: 0.001, is_byok: true, cost_details: { upstream_inference_cost: 0.02 } };
+  assert.deepEqual(await usageFor(openrouter, byok), [{ ...counts, costUsd: 0.001 }]);
+  // Another host's cost may be in any unit.
+  for (const url of [
+    "https://example.test/v1",
+    "https://openrouter.ai.example.test/v1",
+    "https://example.test/openrouter.ai",
+  ]) {
+    assert.deepEqual(await usageFor(url, { cost: 0.0125 }), [counts], url);
+  }
+});
+
 test("OpenAI-compatible adapter sends reasoning_effort only when there is one", async () => {
   process.env.TEST_KEY = "key";
   const bodies = recordBodies(() =>

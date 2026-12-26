@@ -131,6 +131,8 @@ An OpenAI-compatible host's cache counts come from `prompt_tokens_details` (`cac
 
 `reasoningTokens` is always part of `outputTokens`, so it is never priced or capped twice. An OpenAI-compatible host's comes from `completion_tokens_details.reasoning_tokens`, normally part of its `completion_tokens`. Where the host's own `total_tokens` shows it is counted apart, as xAI's does, the adapter adds it to `outputTokens`. The Claude API's is `output_tokens_details.thinking_tokens`, part of its `output_tokens` and sent only at the end of a reply. The Gemini API's is `thoughtsTokenCount`, which its `candidatesTokenCount` leaves out, so the adapter adds it.
 
+OpenRouter's `costUsd` is its `usage.cost`, what it charged your account for the call. On your own provider key (BYOK) that is only OpenRouter's fee, without what the provider bills you. It is unset for every other API backend.
+
 | CLI         | Where its usage comes from                                                                                                            |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code | The `result` message, chat (`--output-format json`) and agent mode alike: `modelUsage` summed over every model, and `total_cost_usd`. |

@@ -38,6 +38,8 @@ interface ChunkUsage {
     cache_write_tokens?: number | null;
   } | null;
   completion_tokens_details?: { reasoning_tokens?: number | null } | null;
+  /** Sent by OpenRouter: see costOf. */
+  cost?: unknown;
 }
 
 /**
@@ -52,11 +54,23 @@ function outputTokensOf(usage: ChunkUsage): number {
   return separate ? output + reasoning : output;
 }
 
+/**
+ * What OpenRouter charged the account for the call, in US dollars. On a person's own provider key
+ * that is only its fee: the provider bills them the rest. Another host's `cost` may be in any unit.
+ * https://openrouter.ai/docs/cookbook/administration/usage-accounting.md
+ */
+function costOf({ cost }: ChunkUsage, baseUrl: string | undefined): number | undefined {
+  if (!baseUrl || !URL.canParse(baseUrl)) return undefined;
+  if (new URL(baseUrl).hostname !== "openrouter.ai") return undefined;
+  return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+}
+
 /** The counts the host gave. A detail it left out stays unset: unknown, not none. */
-function usageEvent(usage: ChunkUsage): OutputEvent {
+function usageEvent(usage: ChunkUsage, baseUrl: string | undefined): OutputEvent {
   const cached = usage.prompt_tokens_details?.cached_tokens;
   const written = usage.prompt_tokens_details?.cache_write_tokens;
   const reasoning = usage.completion_tokens_details?.reasoning_tokens;
+  const costUsd = costOf(usage, baseUrl);
   return {
     type: "usage",
     inputTokens: usage.prompt_tokens ?? 0,
@@ -64,6 +78,7 @@ function usageEvent(usage: ChunkUsage): OutputEvent {
     ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
     ...(typeof written === "number" ? { cacheWriteTokens: written } : {}),
     ...(typeof reasoning === "number" ? { reasoningTokens: reasoning } : {}),
+    ...(costUsd === undefined ? {} : { costUsd }),
   };
 }
 
@@ -245,7 +260,7 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       if (refusal || finishReason === "content_filter") refused = true;
       if (finishReason && FAILED.includes(finishReason)) failure = finishReason;
       if (text) yield { type: "text", text };
-      if (chunk.usage) yield usageEvent(chunk.usage);
+      if (chunk.usage) yield usageEvent(chunk.usage, backend.baseUrl);
     }
     const error = streaming ? undefined : errorIn(Buffer.concat(start).toString("utf8"));
     if (error) throw errorFromEvent(error, keys);
