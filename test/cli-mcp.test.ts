@@ -17,7 +17,7 @@ import { buildInvocation, createCliAdapter } from "../src/adapters/cli.ts";
 import type { SpawnFn } from "../src/adapters/cli.ts";
 import { codexServerNames } from "../src/adapters/cli-mcp.ts";
 import type { AdapterName, Backend, BackendError, GenerateInput, McpServer } from "../src/types.ts";
-import { makeBackend } from "./helpers.ts";
+import { olderCodex, makeBackend } from "./helpers.ts";
 
 const ROOT = mkdtempSync(path.join(os.tmpdir(), "model-backends-mcp-test "));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -70,7 +70,7 @@ function fakeCli(script: string) {
     });
     return spawn(process.execPath, ["-e", script], options) as ReturnType<SpawnFn>;
   };
-  return { calls, spawnFn };
+  return { calls, spawnFn: olderCodex(spawnFn) };
 }
 
 const ANSWERS: Record<string, string> = {

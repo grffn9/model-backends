@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { TestContext } from "node:test";
+import type { SpawnFn } from "../src/adapters/cli.ts";
 import type { Account, Backend, GenerateInput, OutputEvent } from "../src/types.ts";
 
 export function makeBackend(overrides: Partial<Backend> & { id: string }): Backend {
@@ -20,6 +22,14 @@ export function makeBackend(overrides: Partial<Backend> & { id: string }): Backe
 
 export function makeAccount(id: string, overrides: Partial<Account> = {}): Account {
   return { id, label: id, kind: "subscription", limits: [], limitScope: "account", ...overrides };
+}
+
+/** A stand-in for Codex that has no newer flags, so that `spawnFn` only sees its runs. */
+export function olderCodex(spawnFn: SpawnFn): SpawnFn {
+  return (command, args, options) =>
+    args.includes("--help")
+      ? (spawn(process.execPath, ["-e", ""], options) as ReturnType<SpawnFn>)
+      : spawnFn(command, args, options);
 }
 
 export type Script = (input: GenerateInput) => AsyncIterable<OutputEvent>;
