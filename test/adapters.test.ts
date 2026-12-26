@@ -2146,6 +2146,141 @@ test("a Claude refusal reports the tokens it is billed for", async () => {
   assert.deepEqual(await refuse(null, ""), { type: "usage", inputTokens: 0, outputTokens: 0 });
 });
 
+/** One attempt in a Claude reply's usage.iterations. */
+const claudeAttempt = (type: string, input: number, output: number, read = 0, write = 0) => ({
+  type,
+  model: "m",
+  input_tokens: input,
+  output_tokens: output,
+  cache_read_input_tokens: read,
+  cache_creation_input_tokens: write,
+});
+
+/** The block that marks where a model declined and the next took over. */
+const claudeHandover = (category: string | null) => [
+  {
+    type: "content_block_start",
+    index: 0,
+    content_block: {
+      type: "fallback",
+      from: { model: "a" },
+      to: { model: "b" },
+      trigger: { type: "refusal", category },
+    },
+  },
+  { type: "content_block_stop", index: 0 },
+];
+
+/** Numbers the blocks of a Claude stream in order. */
+function claudeBlocks(...blocks: Record<string, unknown>[][]) {
+  return blocks.flatMap((events, index) =>
+    events.map((event) => ({ ...event, type: String(event.type), index })),
+  );
+}
+
+test("Claude usage counts each attempt that is billed after a refusal fallback", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const usageFor = async (
+    blocks: Record<string, unknown>[][],
+    iterations: unknown,
+    details?: unknown,
+  ) => {
+    fakeClaudeApi(
+      200,
+      [],
+      claudeSse([
+        claudeStart({ input_tokens: 412, output_tokens: 1 }),
+        ...claudeBlocks(...blocks),
+        {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: { output_tokens: 264, iterations, output_tokens_details: details },
+        },
+        { type: "message_stop" },
+      ]),
+    );
+    return usageOf(await drain(anthropicAdapter, claudeBackend)).at(-1);
+  };
+  const usage = (inputTokens: number, outputTokens: number, cached = 0, written = 0) => ({
+    type: "usage",
+    inputTokens,
+    outputTokens,
+    cachedInputTokens: cached,
+    cacheWriteTokens: written,
+  });
+  const answer = claudeText("Hi");
+  const served = claudeAttempt("fallback_message", 412, 264, 10, 5);
+  const declined = claudeAttempt("message", 535, 0, 20, 7);
+
+  // Declined before any output: billed in some categories only.
+  assert.deepEqual(
+    await usageFor([claudeHandover("bio"), answer], [declined, served]),
+    usage(535 + 27 + 412 + 15, 264, 30, 12),
+  );
+  for (const category of ["cyber", null]) {
+    assert.deepEqual(
+      await usageFor([claudeHandover(category), answer], [declined, served]),
+      usage(412 + 15, 264, 10, 5),
+    );
+  }
+  // Declined partway: billed in any category, output included.
+  const partway = [claudeAttempt("message", 535, 40), served];
+  const cutOff = [claudeText("Par"), claudeHandover("cyber"), answer];
+  assert.deepEqual(await usageFor(cutOff, partway), usage(535 + 412 + 15, 304, 10, 5));
+  // Each attempt goes by its own category.
+  assert.deepEqual(
+    await usageFor(
+      [claudeHandover("cyber"), claudeHandover("bio"), answer],
+      [claudeAttempt("message", 1000, 0), declined, served],
+    ),
+    usage(535 + 27 + 412 + 15, 264, 30, 12),
+  );
+  // Thinking is reported for the last attempt alone, so with output from another it isn't known.
+  const thinking = { thinking_tokens: 100 };
+  assert.deepEqual(await usageFor([claudeHandover("bio"), answer], [declined, served], thinking), {
+    ...usage(535 + 27 + 412 + 15, 264, 30, 12),
+    reasoningTokens: 100,
+  });
+  assert.deepEqual(await usageFor(cutOff, partway, thinking), usage(962, 304, 10, 5));
+  // Without the attempts, or with ones that can't be matched to the refusals, the reply's own
+  // counts stand.
+  const own = { type: "usage", inputTokens: 412, outputTokens: 264 };
+  for (const iterations of [null, undefined, [], [served]]) {
+    assert.deepEqual(await usageFor([claudeHandover("bio"), answer], iterations), own);
+  }
+  assert.deepEqual(await usageFor([answer], [served]), own);
+});
+
+test("Claude usage leaves out unbilled refusals when every model declines", async () => {
+  process.env.TEST_KEY = "sk-test";
+  const refuse = async (first: string, last: string, text: string, iterations: unknown) => {
+    const [delta, stop] = claudeRefusal(last, { output_tokens: text ? 7 : 0 });
+    fakeClaudeApi(
+      200,
+      [],
+      claudeSse([
+        claudeStart({ input_tokens: 412, output_tokens: 0 }),
+        ...claudeBlocks(claudeHandover(first), ...(text ? [claudeText(text)] : [])),
+        { ...delta!, usage: { output_tokens: text ? 7 : 0, iterations } },
+        stop!,
+      ]),
+    );
+    const usage = usageOf(await drainFailing(anthropicAdapter, claudeBackend, "refused")).at(-1);
+    return usage && [usage.inputTokens, usage.outputTokens];
+  };
+  const attempts = (output: number) => [
+    claudeAttempt("message", 535, 0),
+    claudeAttempt("fallback_message", 412, output),
+  ];
+  assert.deepEqual(await refuse("cyber", "cyber", "", null), [0, 0]);
+  assert.deepEqual(await refuse("cyber", "bio", "", null), [412, 0]);
+  assert.deepEqual(await refuse("cyber", "cyber", "Hi", null), [412, 7]);
+  assert.deepEqual(await refuse("cyber", "cyber", "", attempts(0)), [0, 0]);
+  assert.deepEqual(await refuse("bio", "cyber", "", attempts(0)), [535, 0]);
+  assert.deepEqual(await refuse("cyber", "bio", "", attempts(0)), [412, 0]);
+  assert.deepEqual(await refuse("bio", "cyber", "Hi", attempts(7)), [947, 7]);
+});
+
 test("Claude adapter asks for a refusal fallback on the models that have one", async () => {
   process.env.TEST_KEY = "sk-test";
   const sent = async (model: string) => {

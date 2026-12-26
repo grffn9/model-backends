@@ -77,6 +77,48 @@ function usageEvent(counts: Counts): OutputEvent {
   };
 }
 
+/**
+ * The counts of every attempt billed for a reply that a refusal fallback took over. The reply's own
+ * counts are for its last attempt alone, so these replace them. Null when no fallback ran, or the
+ * attempts aren't listed one for each model, so which were billed can't be told.
+ * https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/pricing
+ */
+function billedCounts({
+  content,
+  usage,
+  stop_reason,
+  stop_details,
+}: Anthropic.Beta.BetaMessage): Counts | null {
+  const declines = content.flatMap((block) => (block.type === "fallback" ? [block.trigger] : []));
+  const attempts = (usage.iterations ?? []).filter(
+    ({ type }) => type === "message" || type === "fallback_message",
+  );
+  if (!declines.length || attempts.length !== declines.length + 1) return null;
+  if (stop_reason === "refusal") {
+    declines.push({ type: "refusal", category: stop_details?.category ?? null });
+  }
+  const billed = attempts.filter((attempt, index) => {
+    const decline = declines[index];
+    return !decline || attempt.output_tokens > 0 || BILLED_REFUSALS.has(decline.category ?? "");
+  });
+  const sum = (count: "input_tokens" | "output_tokens") =>
+    billed.reduce((total, attempt) => total + attempt[count], 0);
+  const sumCache = (count: "cache_read_input_tokens" | "cache_creation_input_tokens") => {
+    const known = billed.map((attempt) => attempt[count]).filter((n) => typeof n === "number");
+    return known.length ? known.reduce((total, n) => total + n, 0) : null;
+  };
+  const output = sum("output_tokens");
+  return {
+    input_tokens: sum("input_tokens"),
+    cache_read_input_tokens: sumCache("cache_read_input_tokens"),
+    cache_creation_input_tokens: sumCache("cache_creation_input_tokens"),
+    output_tokens: output,
+    // Only the last attempt's thinking is reported, which is all of it if no other wrote anything.
+    output_tokens_details:
+      output === attempts.at(-1)?.output_tokens ? usage.output_tokens_details : null,
+  };
+}
+
 export function buildMessages({
   messages,
   attachments,
@@ -257,8 +299,12 @@ export const anthropicAdapter: Adapter = async function* (backend, input) {
       }
     }
     const final = await stream.finalMessage();
+    const billed = billedCounts(final);
+    if (billed) yield usageEvent(billed);
     if (final.stop_reason === "refusal") {
-      if (!final.content.length && !BILLED_REFUSALS.has(final.stop_details?.category ?? "")) {
+      // A fallback block marks where a model declined, and isn't output.
+      const wrote = final.content.some((block) => block.type !== "fallback");
+      if (!billed && !wrote && !BILLED_REFUSALS.has(final.stop_details?.category ?? "")) {
         yield { type: "usage", inputTokens: 0, outputTokens: 0 };
       }
       throw new BackendError("refused", "Claude declined this request");
