@@ -1038,8 +1038,10 @@ test("an error event in a stream has the kind its status would have", async () =
     "unavailable",
   );
   for (const error_type of ["content_policy_violation", "refusal"]) {
-    const error = { code: 403, message, metadata: { error_type } };
-    assert.equal(await kindOf(openaiAdapter, openai, error), "refused", error_type);
+    for (const code of [403, undefined]) {
+      const error = { code, message, metadata: { error_type } };
+      assert.equal(await kindOf(openaiAdapter, openai, error), "refused", error_type);
+    }
   }
 });
 
@@ -1457,6 +1459,67 @@ test("OpenAI-compatible adapter sends no key to a local server without one, and 
   await drainFailing(openaiAdapter, { ...local, apiKeyEnv: "TEST_KEY" }, "auth");
   await drainFailing(openaiAdapter, { ...local, baseUrl: "https://example.test" }, "auth");
   assert.equal(sent.length, 1);
+});
+
+test("an OpenRouter 403 is a rejected key only when nothing else explains it", async () => {
+  process.env.TEST_KEY = "sk-router-secret";
+  const backend = makeBackend({ id: "r", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  // The key straddles the 300 characters an error keeps, so it must go before the cut.
+  const message = `Not allowed. ${"x".repeat(282)}sk-router-secret`;
+  const flagged = { flagged_input: "my private prompt", provider_name: "P", model_slug: "m" };
+  const failureOf = async (metadata: unknown, inStream: boolean) => {
+    const body = JSON.stringify({ error: { code: 403, message, metadata } });
+    globalThis.fetch = (async () =>
+      inStream
+        ? sseResponse([body])
+        : new Response(body, { status: 403 })) as unknown as typeof fetch;
+    let failure: BackendError | undefined;
+    await assert.rejects(drain(openaiAdapter, backend), (error: BackendError) => {
+      failure = error;
+      return true;
+    });
+    assert.ok(failure);
+    assert.doesNotMatch(failure.message, /sk-r/);
+    return failure;
+  };
+  for (const inStream of [false, true]) {
+    for (const metadata of [
+      { reasons: ["violence"], ...flagged },
+      { patterns: ["ssn"], ...flagged },
+      { error_type: "content_policy_violation", raw: "my private prompt" },
+      { error_type: "refusal", raw: "my private prompt" },
+    ]) {
+      const failure = await failureOf(metadata, inStream);
+      assert.equal(failure.kind, "refused", JSON.stringify(metadata));
+      assert.match(failure.message, /Not allowed/);
+      assert.doesNotMatch(failure.message, /private/);
+    }
+    for (const limit_source of [
+      "openrouter_guardrail_budget",
+      "openrouter_workspace_budget",
+      "openrouter_key_limit",
+    ]) {
+      const resets_at = new Date(Date.now() + 3_600_000).toISOString();
+      const failure = await failureOf({ limit_source, resets_at }, inStream);
+      assert.equal(failure.kind, "rate_limit", limit_source);
+      const pause = failure.retryAfterMs ?? 0;
+      assert.ok(pause > 3_500_000 && pause <= 3_600_000, String(pause));
+      // A lifetime budget never resets.
+      const lifetime = await failureOf({ limit_source, resets_at: null }, inStream);
+      assert.equal(lifetime.kind, "rate_limit");
+      assert.equal(lifetime.retryAfterMs, undefined);
+    }
+    for (const metadata of [
+      undefined,
+      null,
+      {},
+      { error_type: "permission_denied" },
+      { reasons: "none", limit_source: "something_else" },
+    ]) {
+      const failure = await failureOf(metadata, inStream);
+      assert.equal(failure.kind, "auth", JSON.stringify(metadata));
+    }
+  }
 });
 
 test("OpenAI-compatible adapter maps an auth failure", async () => {

@@ -3,7 +3,13 @@ import { isLocalBackend } from "../local-servers.ts";
 import { keysInUse, redactError, redactKeys } from "../redact.ts";
 import { BackendError } from "../types.ts";
 import type { Adapter, Attachment, GenerateInput, OutputEvent } from "../types.ts";
-import { errorFromEvent, errorFromFetch, errorFromStatus, readSse } from "./http.ts";
+import {
+  errorFromEvent,
+  errorFromFetch,
+  errorFromForbidden,
+  errorFromStatus,
+  readSse,
+} from "./http.ts";
 import type { StreamError } from "./http.ts";
 
 /** A part of a reply that Mistral's reasoning models send as a list, as they think and just after. */
@@ -194,11 +200,13 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       signal: input.signal,
     });
     if (!response.ok || !response.body) {
-      throw errorFromStatus(
-        response.status,
-        redactKeys(await response.text(), keys),
-        response.headers.get("retry-after"),
-      );
+      // Read whole, since an error keeps only the start of it.
+      const body = redactKeys(await response.text(), keys);
+      const error = response.status === 403 ? errorIn(body) : undefined;
+      const forbidden =
+        error && typeof error === "object" ? errorFromForbidden(error, keys) : undefined;
+      if (forbidden) throw forbidden;
+      throw errorFromStatus(response.status, body, response.headers.get("retry-after"));
     }
 
     // A host may answer 200 with a JSON error in place of the stream. The type alone doesn't say
