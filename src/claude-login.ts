@@ -290,6 +290,9 @@ export class ClaudeLogin {
   private state: ClaudeLoginSnapshot["state"] = "idle";
   private error = "";
   private timer: NodeJS.Timeout | undefined;
+  /** Counts cancel() and signOut(), so a start() still waiting to open its terminal sees one. */
+  private stops = 0;
+  private signingOut: Promise<void> | null = null;
 
   constructor(options: ClaudeLoginOptions) {
     this.folder = path.resolve(options.folder);
@@ -345,8 +348,13 @@ export class ClaudeLogin {
     }
   }
 
-  /** Runs `claude auth login --claudeai` in a fresh terminal, ending one already open. */
+  /**
+   * Runs `claude auth login --claudeai` in a fresh terminal, ending one already open. Waits for a
+   * sign-out under way, which deletes the folder. If cancel() or signOut() is called before the
+   * terminal opens, none does, and the snapshot returned is not "running".
+   */
   async start(): Promise<ClaudeLoginSnapshot> {
+    const stops = this.stops;
     const command = this.command();
     if (!command) throw new Error("Claude Code isn't installed here");
     let spawnPty = this.spawnPty;
@@ -355,7 +363,12 @@ export class ClaudeLogin {
       if ("problem" in loaded) throw new Error(loaded.problem);
       spawnPty = loaded.spawn;
     }
-    this.cancel();
+    if (this.signingOut) {
+      // Whoever signed out hears why it failed; this sign-in goes ahead either way.
+      await this.signingOut.catch(() => {});
+    }
+    if (this.stops !== stops) return this.snapshot();
+    this.endTerminal();
     mkdirSync(this.folder, { recursive: true });
     rmSync(path.join(this.folder, SIGNED_IN_MARKER), { force: true });
 
@@ -417,8 +430,13 @@ export class ClaudeLogin {
     };
   }
 
-  /** Ends a sign-in that is open. */
+  /** Ends a sign-in that is open, or about to open. */
   cancel(): void {
+    this.stops += 1;
+    this.endTerminal();
+  }
+
+  private endTerminal(): void {
     const pty = this.pty;
     this.pty = null;
     clearTimeout(this.timer);
@@ -432,9 +450,19 @@ export class ClaudeLogin {
     }
   }
 
-  /** Signs Claude Code out of this folder with `claude auth logout`, then deletes the folder. */
-  async signOut(): Promise<void> {
+  /**
+   * Signs Claude Code out of this folder with `claude auth logout`, then deletes the folder.
+   * Called again before it is done, it gives the same promise.
+   */
+  signOut(): Promise<void> {
     this.cancel();
+    this.signingOut ??= this.logOut().finally(() => {
+      this.signingOut = null;
+    });
+    return this.signingOut;
+  }
+
+  private async logOut(): Promise<void> {
     const command = this.command();
     if (command && existsSync(this.folder)) {
       await this.run(command, ["auth", "logout"], {

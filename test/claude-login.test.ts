@@ -248,6 +248,103 @@ test("signing out runs claude auth logout, then deletes the folder", async () =>
   assert.equal(login.connected(), false);
 });
 
+/** A login whose claude commands each wait until the test answers them. */
+function heldHarness() {
+  const dir = folder();
+  const ptys: FakePty[] = [];
+  const held: {
+    args: string[];
+    answer: (result: { code: number | null; stdout: string }) => void;
+    fail: (error: Error) => void;
+  }[] = [];
+  const login = new ClaudeLogin({
+    folder: dir,
+    command: "claude",
+    env: {},
+    spawnPty: () => {
+      const pty = new FakePty();
+      ptys.push(pty);
+      return pty;
+    },
+    run: (_file, args) =>
+      new Promise((answer, fail) => {
+        held.push({ args, answer, fail });
+      }),
+  });
+  return { login, ptys, held, dir };
+}
+
+test("a sign-in started during a sign-out waits for it and keeps its folder", async () => {
+  const { login, ptys, held, dir } = heldHarness();
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "old.json"), "{}");
+  const signingOut = login.signOut();
+  const starting = login.start();
+  await settle();
+  assert.equal(ptys.length, 0, "no terminal opens while claude auth logout runs");
+  held[0]!.answer({ code: 0, stdout: "" });
+  await signingOut;
+  assert.equal((await starting).state, "running");
+  assert.equal(login.snapshot().state, "running");
+  assert.equal(ptys.length, 1);
+  assert.deepEqual(readdirSync(dir), [], "the old folder went, and the new one stays");
+  login.send("code");
+  assert.deepEqual(ptys[0]!.written, ["code\r"]);
+});
+
+test("a sign-in started during a sign-out that fails still opens", async () => {
+  const { login, held } = heldHarness();
+  mkdirSync(login.folder, { recursive: true });
+  const signingOut = login.signOut();
+  const starting = login.start();
+  held[0]!.fail(new Error("spawn failed"));
+  await assert.rejects(signingOut, /spawn failed/);
+  assert.equal((await starting).state, "running");
+});
+
+test("signing out twice runs one claude auth logout", async () => {
+  const { login, held, dir } = heldHarness();
+  mkdirSync(dir, { recursive: true });
+  const both = [login.signOut(), login.signOut()];
+  assert.equal(held.length, 1);
+  held[0]!.answer({ code: 0, stdout: "" });
+  await Promise.all(both);
+  mkdirSync(dir, { recursive: true });
+  const again = login.signOut();
+  assert.equal(held.length, 2, "a later sign-out runs its own");
+  held[1]!.answer({ code: 0, stdout: "" });
+  await again;
+});
+
+for (const stop of ["cancel", "signOut"] as const) {
+  test(`${stop}() while a sign-in is waiting to open stops it opening`, async () => {
+    const { login, ptys, held, dir } = heldHarness();
+    mkdirSync(dir, { recursive: true });
+    const signingOut = login.signOut();
+    const starting = login.start();
+    const stopping = login[stop]();
+    held[0]!.answer({ code: 0, stdout: "" });
+    await Promise.all([signingOut, stopping]);
+    assert.equal((await starting).state, "idle");
+    assert.equal(ptys.length, 0);
+    assert.equal(existsSync(dir), false);
+  });
+}
+
+test("of two sign-ins waiting to open, the last keeps its terminal", async () => {
+  const { login, ptys, held, dir } = heldHarness();
+  mkdirSync(dir, { recursive: true });
+  const signingOut = login.signOut();
+  const starting = [login.start(), login.start()];
+  held[0]!.answer({ code: 0, stdout: "" });
+  await Promise.all([signingOut, ...starting]);
+  assert.deepEqual(
+    ptys.map((pty) => pty.killed),
+    [true, false],
+  );
+  assert.equal(login.snapshot().state, "running");
+});
+
 test("without Claude Code it says so", async () => {
   const login = new ClaudeLogin({
     folder: folder(),
