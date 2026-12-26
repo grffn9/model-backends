@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { spawn as crossSpawn } from "cross-spawn";
 import { applyEffort } from "../effort.ts";
 import { mcpSecrets } from "../mcp-secrets.ts";
@@ -14,6 +15,7 @@ import {
   privateFolder,
   privateFolders,
   privateRepository,
+  removeLeftoverJson,
   writePrivateJson,
 } from "./private-file.ts";
 import { TREE_OPTIONS, processTree } from "./process-tree.ts";
@@ -465,16 +467,17 @@ const IMAGE_FILE = new RegExp(
 );
 /** Image files this process still needs, however long their runs take. */
 const imagesInUse = new Set<string>();
-/** How much longer than the longest run an image file is kept, for a run that is slow to stop. */
-const IMAGE_GRACE_MS = 60 * 60_000;
+/** How much longer than the longest run its files are kept, for a run that is slow to stop. */
+const LEFTOVER_GRACE_MS = 60 * 60_000;
 
 /**
- * Deletes image files left by a process that was killed before it could. Another process's run
- * may still be using a newer file, so only one older than any run can last goes. A file that
- * can't be deleted is left.
+ * Deletes image files left by a process that was killed before it could, and its config files with
+ * them. Another process's run may still be using a newer file, so only one older than any run can
+ * last goes. A file that can't be deleted is left.
  */
 function removeLeftoverImages(longestRunMs: number): void {
-  const cutoff = Date.now() - longestRunMs - IMAGE_GRACE_MS;
+  const cutoff = Date.now() - longestRunMs - LEFTOVER_GRACE_MS;
+  removeLeftoverJson(cutoff);
   for (const folder of privateFolders("sandbox")) {
     let names: string[];
     try {
@@ -582,6 +585,32 @@ function tryAgainAtMs(output: string, now: number): number | undefined {
   return valid && reset.getTime() > now ? reset.getTime() - now : undefined;
 }
 
+/**
+ * A CLI's output, read as it is written rather than as the caller asks for it, so a slow caller
+ * doesn't hold the CLI up. Ends once `closed` settles and everything read has been taken.
+ */
+function readEagerly(stdout: Readable, closed: Promise<unknown>): AsyncIterable<string> {
+  const chunks: string[] = [];
+  let ended = false;
+  let wake = () => {};
+  stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    chunks.push(chunk);
+    wake();
+  });
+  void closed.then(() => {
+    ended = true;
+    wake();
+  });
+  return (async function* () {
+    for (;;) {
+      const chunk = chunks.shift();
+      if (chunk !== undefined) yield chunk;
+      else if (ended) return;
+      else await new Promise<void>((resolve) => (wake = resolve));
+    }
+  })();
+}
+
 /** Whether a successful run's text is a limit message, which classifyFailure then calls one too. */
 function isLimitNotice(text: string): boolean {
   return LIMIT_NOTICE.test(text) && RATE_LIMIT.test(text);
@@ -685,21 +714,20 @@ export function createCliAdapter(
     let spawnError: Error | undefined;
     let stderr = "";
     let timedOut = false;
-    /** The CLI was stopped, but something that got away holds its output open. */
-    let abandoned = false;
     const closed = new Promise<number | null>((resolve) => {
       child.on("error", (error) => {
         spawnError = error;
         resolve(null);
       });
       child.on("close", (code) => resolve(code));
+      // Something that got away may still hold its output open.
       void tree.stopped.then(() => {
-        abandoned = true;
         child.stdout.destroy();
         child.stderr.destroy();
         resolve(null);
       });
     });
+    const output = readEagerly(child.stdout, closed);
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
       if (stderr.length < 8000) stderr += chunk;
@@ -716,6 +744,8 @@ export function createCliAdapter(
       agent ? agentTimeoutMs : timeoutMs,
     );
     timer.unref();
+    // A caller still working through the output of a run that has ended isn't a timeout.
+    void closed.then(() => clearTimeout(timer));
     input.signal.addEventListener("abort", stop, { once: true });
     if (input.signal.aborted) stop();
 
@@ -754,20 +784,15 @@ export function createCliAdapter(
     };
     try {
       if (sessionId && !refused) yield { type: "session", id: sessionId };
-      child.stdout.setEncoding("utf8");
-      try {
-        for await (const chunk of child.stdout as AsyncIterable<string>) {
-          const clean = chunk.replace(ANSI, "");
-          if (clean.trim()) printed = true;
-          if (stream) {
-            yield* show(stream.push(clean));
-            yield* usageEvent(stream.usage);
-          } else {
-            yield* say(clean);
-          }
+      for await (const chunk of output) {
+        const clean = chunk.replace(ANSI, "");
+        if (clean.trim()) printed = true;
+        if (stream) {
+          yield* show(stream.push(clean));
+          yield* usageEvent(stream.usage);
+        } else {
+          yield* say(clean);
         }
-      } catch (error) {
-        if (!abandoned) throw error;
       }
       const code = await closed;
       const outcome = stream?.finish();
@@ -812,6 +837,7 @@ export function createCliAdapter(
       clearTimeout(timer);
       input.signal.removeEventListener("abort", stop);
       if (child.exitCode === null && child.signalCode === null) stop();
+      child.stdout.destroy();
       if (usageFile) rmSync(usageFile, { force: true });
     }
   }
