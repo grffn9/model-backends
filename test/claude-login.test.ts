@@ -345,6 +345,108 @@ test("of two sign-ins waiting to open, the last keeps its terminal", async () =>
   assert.equal(login.snapshot().state, "running");
 });
 
+const LOGGED_IN = { code: 0, stdout: '{"loggedIn":true}' };
+/** Claude Code exits 1 when it is signed out. */
+const LOGGED_OUT = { code: 1, stdout: '{"loggedIn":false}' };
+
+/** heldHarness, with a folder marked signed in unless told otherwise. */
+function markedHarness(marked = true) {
+  const harness = heldHarness();
+  mkdirSync(harness.dir, { recursive: true });
+  if (marked) writeFileSync(path.join(harness.dir, SIGNED_IN_MARKER), "");
+  return harness;
+}
+
+test("asking Claude Code for its status brings connected() up to date", async () => {
+  const { login, held } = markedHarness();
+  const out = login.status();
+  held[0]!.answer(LOGGED_OUT);
+  assert.equal(await out, false);
+  assert.equal(login.connected(), false);
+  const back = login.status();
+  held[1]!.answer(LOGGED_IN);
+  assert.equal(await back, true);
+  assert.equal(login.connected(), true);
+});
+
+test("a status check that got no answer leaves connected() as it was", async () => {
+  for (const marked of [true, false]) {
+    for (const result of [
+      { code: null, stdout: "" },
+      { code: null, stdout: `{"loggedIn":${!marked}}` },
+      { code: 0, stdout: "not JSON" },
+      { code: 0, stdout: "null" },
+      { code: 0, stdout: '{"loggedIn":"yes"}' },
+      { code: 1, stdout: "" },
+    ]) {
+      const { login, held } = markedHarness(marked);
+      const asked = login.status();
+      held[0]!.answer(result);
+      assert.equal(await asked, false);
+      assert.equal(login.connected(), marked, JSON.stringify(result));
+    }
+    const { login, held } = markedHarness(marked);
+    const asked = login.status();
+    held[0]!.fail(new Error("spawn failed"));
+    await assert.rejects(asked, /spawn failed/);
+    assert.equal(login.connected(), marked);
+  }
+});
+
+test("a status answer from before a sign-out or a sign-in changes nothing", async () => {
+  const signedOut = markedHarness();
+  const before = signedOut.login.status();
+  const signingOut = signedOut.login.signOut();
+  const during = signedOut.login.status();
+  signedOut.held[1]!.answer({ code: 0, stdout: "" });
+  await signingOut;
+  mkdirSync(signedOut.dir, { recursive: true });
+  signedOut.held[0]!.answer(LOGGED_IN);
+  signedOut.held[2]!.answer(LOGGED_IN);
+  await Promise.all([before, during]);
+  assert.equal(signedOut.login.connected(), false);
+
+  const signedIn = markedHarness(false);
+  const early = signedIn.login.status();
+  await signedIn.login.start();
+  const open = signedIn.login.status();
+  signedIn.ptys[0]!.close(0);
+  signedIn.held[2]!.answer(LOGGED_IN);
+  await settle();
+  assert.equal(signedIn.login.connected(), true);
+  signedIn.held[0]!.answer(LOGGED_OUT);
+  signedIn.held[1]!.answer(LOGGED_OUT);
+  await Promise.all([early, open]);
+  assert.equal(signedIn.login.connected(), true);
+});
+
+test("a new sign-in given up leaves the person connected on the old one", async () => {
+  const { login } = markedHarness();
+  const snapshot = await login.start();
+  assert.equal(snapshot.connected, false, "an open sign-in isn't shown as done");
+  assert.equal(login.connected(), true, "runs still work on the old sign-in");
+  login.cancel();
+  assert.deepEqual(
+    [login.snapshot().state, login.snapshot().connected, login.connected()],
+    ["idle", true, true],
+  );
+});
+
+test("a new sign-in that fails asks whether the old one still holds", async () => {
+  for (const [answer, connected] of [
+    [LOGGED_IN, true],
+    [LOGGED_OUT, false],
+  ] as const) {
+    const { login, ptys, held } = markedHarness();
+    await login.start();
+    ptys[0]!.close(1);
+    held[0]!.answer(answer);
+    await settle();
+    assert.equal(login.snapshot().state, "failed");
+    assert.equal(login.snapshot().connected, connected);
+  }
+});
+
 test("without Claude Code it says so", async () => {
   const login = new ClaudeLogin({
     folder: folder(),

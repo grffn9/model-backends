@@ -151,6 +151,7 @@ export interface ClaudeLoginSnapshot {
   /** What the terminal shows, escape codes dropped. */
   lines: string[];
   error: string;
+  /** Signed in, as connected() says, but false while a sign-in is open. */
   connected: boolean;
 }
 
@@ -292,6 +293,8 @@ export class ClaudeLogin {
   private timer: NodeJS.Timeout | undefined;
   /** Counts cancel() and signOut(), so a start() still waiting to open its terminal sees one. */
   private stops = 0;
+  /** Counts sign-ins opening, finishing and ending, so a status asked before one isn't kept. */
+  private changes = 0;
   private signingOut: Promise<void> | null = null;
 
   constructor(options: ClaudeLoginOptions) {
@@ -331,21 +334,47 @@ export class ClaudeLogin {
     return { CLAUDE_CONFIG_DIR: this.folder };
   }
 
-  /** Asks Claude Code whether this folder is signed in to a Claude plan (`loggedIn`). */
+  /**
+   * Asks Claude Code whether this folder is signed in to a Claude plan (`loggedIn`), and keeps
+   * the answer for connected(). No answer (a timeout, or Claude Code not starting) is false here
+   * but leaves connected() as it was, as does one a sign-in or sign-out has since overtaken.
+   */
   async status(): Promise<boolean> {
+    const changes = this.changes;
+    const signingOut = this.signingOut !== null;
+    const loggedIn = await this.ask();
+    if (loggedIn !== undefined && !signingOut && this.changes === changes) {
+      try {
+        this.mark(loggedIn);
+      } catch {
+        // The folder went away or can't be written: the answer still stands.
+      }
+    }
+    return loggedIn === true;
+  }
+
+  /** What Claude Code says, or undefined when it gave no answer. */
+  private async ask(): Promise<boolean | undefined> {
     const command = this.command();
-    if (!command || !existsSync(this.folder)) return false;
-    const { stdout } = await this.run(command, ["auth", "status", "--json"], {
+    if (!command || !existsSync(this.folder)) return undefined;
+    const { code, stdout } = await this.run(command, ["auth", "status", "--json"], {
       cwd: this.folder,
       env: this.env(),
       timeoutMs: STATUS_TIMEOUT_MS,
     });
+    if (code === null) return undefined; // timed out, or never started
     try {
-      const data = JSON.parse(stdout || "{}") as { loggedIn?: unknown } | null;
-      return data?.loggedIn === true;
+      const data = JSON.parse(stdout) as { loggedIn?: unknown } | null;
+      return typeof data?.loggedIn === "boolean" ? data.loggedIn : undefined;
     } catch {
-      return false;
+      return undefined;
     }
+  }
+
+  private mark(loggedIn: boolean): void {
+    const marker = path.join(this.folder, SIGNED_IN_MARKER);
+    if (loggedIn) writeFileSync(marker, "");
+    else rmSync(marker, { force: true });
   }
 
   /**
@@ -370,8 +399,8 @@ export class ClaudeLogin {
     if (this.stops !== stops) return this.snapshot();
     this.endTerminal();
     mkdirSync(this.folder, { recursive: true });
-    rmSync(path.join(this.folder, SIGNED_IN_MARKER), { force: true });
 
+    // The marker stays until this sign-in's result is known: until then the old one still holds.
     const pty = spawnPty(command, ["auth", "login", "--claudeai"], {
       name: "xterm-256color",
       cols: COLUMNS,
@@ -380,6 +409,7 @@ export class ClaudeLogin {
       env: this.env(),
     });
     this.pty = pty;
+    this.changes += 1;
     this.output = "";
     this.state = "running";
     this.error = "";
@@ -398,9 +428,11 @@ export class ClaudeLogin {
     let signedIn: boolean;
     let error = "Claude Code didn't finish signing in: try again";
     try {
-      signedIn = exitCode === 0 && (await this.status());
+      // After a failure, only an earlier sign-in is worth asking about.
+      const loggedIn = exitCode === 0 || this.connected() ? await this.ask() : undefined;
       if (this.pty !== pty) return;
-      if (signedIn) writeFileSync(path.join(this.folder, SIGNED_IN_MARKER), "");
+      if (loggedIn !== undefined) this.mark(loggedIn);
+      signedIn = exitCode === 0 && loggedIn === true;
     } catch (cause) {
       // The folder went away, or the disk is full. Nothing awaits this, so it must not reject.
       signedIn = false;
@@ -408,6 +440,7 @@ export class ClaudeLogin {
     }
     if (this.pty !== pty) return;
     this.pty = null;
+    this.changes += 1;
     this.state = signedIn ? "signed-in" : "failed";
     this.error = signedIn ? "" : error;
   }
@@ -426,7 +459,8 @@ export class ClaudeLogin {
       state: this.state,
       lines: screenLines(this.output),
       error: this.error,
-      connected: this.connected(),
+      // An earlier sign-in must not make an open one look finished.
+      connected: this.state !== "running" && this.connected(),
     };
   }
 
@@ -437,6 +471,7 @@ export class ClaudeLogin {
   }
 
   private endTerminal(): void {
+    this.changes += 1;
     const pty = this.pty;
     this.pty = null;
     clearTimeout(this.timer);
