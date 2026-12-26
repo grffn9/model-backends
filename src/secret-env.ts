@@ -10,11 +10,17 @@ type Env = Record<string, string | undefined>;
  */
 const SECRETS =
   /(_API_KEY$|^ANTHROPIC_|^CLAUDECODE$|^CLAUDE_CODE_|^CLAUDE_CONFIG_DIR$|^CODEX_ACCESS_TOKEN$|_CLIENT_SECRET$|_REFRESH_TOKEN$)/i;
-/** GitHub tokens, which only the Copilot CLI needs. */
-const GITHUB_TOKENS = /^(GH_TOKEN|GITHUB_TOKEN|COPILOT_GITHUB_TOKEN)$/i;
+/**
+ * GitHub tokens, and the model provider Copilot runs on in place of GitHub's. Only the Copilot CLI
+ * needs them, and only on the host's own sign-in: a person's run must not move to that provider.
+ */
+const COPILOT_HOST = /^(GH_TOKEN$|GITHUB_TOKEN$|COPILOT_GITHUB_TOKEN$|COPILOT_PROVIDERS?_)/i;
 
 export interface WithoutSecretsOptions {
-  /** Keep GH_TOKEN, GITHUB_TOKEN and COPILOT_GITHUB_TOKEN, for a child that signs in to GitHub. */
+  /**
+   * Keep GH_TOKEN, GITHUB_TOKEN, COPILOT_GITHUB_TOKEN and Copilot's own provider settings, for a
+   * child that signs in to GitHub as the host.
+   */
   keepGithubTokens?: boolean;
 }
 
@@ -26,7 +32,7 @@ export function withoutSecrets(
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined || SECRETS.test(key)) continue;
-    if (!options.keepGithubTokens && GITHUB_TOKENS.test(key)) continue;
+    if (!options.keepGithubTokens && COPILOT_HOST.test(key)) continue;
     result[key] = value;
   }
   return result;

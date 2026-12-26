@@ -31,10 +31,33 @@ export const HOST_CLAUDE_SIGN_INS = [
   "ANTHROPIC_BASE_URL",
 ] as const;
 
+/**
+ * What a backend's own variables may hold that would run Claude Code on the host's credentials or
+ * on another provider (Bedrock, Vertex, Foundry and the like) instead of the person's plan. A
+ * switch this package doesn't know counts as one; the two excepted only choose tools.
+ */
+const HOST_CLAUDE =
+  /^(ANTHROPIC_|AWS_BEARER_TOKEN_BEDROCK$|CLAUDE_CODE_(USE_(?!POWERSHELL_TOOL$|NATIVE_FILE_SEARCH$)|SKIP_\w+_AUTH$|OAUTH_|API_|\w+_TOKEN$))/i;
+/** The same for copilot: a model provider of the host's in place of GitHub's. */
+const HOST_COPILOT = /^COPILOT_PROVIDERS?_/i;
+
+const BEDROCK_TOKEN = "AWS_BEARER_TOKEN_BEDROCK";
+
+/**
+ * The Bedrock token's name, also as this process has it: Windows names have no fixed case. The
+ * host's own Claude Code may run on it, so withoutSecrets leaves it, and a login takes it out.
+ */
+function bedrockTokenNames(): string[] {
+  const names = Object.keys(process.env).filter((name) => name.toUpperCase() === BEDROCK_TOKEN);
+  return [BEDROCK_TOKEN, ...names];
+}
+
 /** What a Claude Code run on a person's plan gets: their folder, and no host sign-in. */
 export function claudeCliLogin(configDir: string): Record<string, string> {
   return {
-    ...Object.fromEntries(HOST_CLAUDE_SIGN_INS.map((name) => [name, ""])),
+    ...Object.fromEntries(
+      [...HOST_CLAUDE_SIGN_INS, ...bedrockTokenNames()].map((name) => [name, ""]),
+    ),
     CLAUDE_CONFIG_DIR: configDir,
   };
 }
@@ -74,16 +97,19 @@ function bind(backend: Backend, user: UserAi): Backend | null {
         }
       : null;
   let login: Record<string, string>;
+  let hosts: RegExp;
   switch (backend.adapter) {
     case "claude-cli":
       // On an Anthropic-compatible host such as OpenRouter: the person's key for that host.
       if (backend.baseUrl) return withKey();
       if (!present(user.claudeConfigDir)) return null;
       login = claudeCliLogin(user.claudeConfigDir);
+      hosts = HOST_CLAUDE;
       break;
     case "copilot":
       if (!present(user.copilotToken)) return null;
       login = copilotCliLogin(user.copilotToken.trim());
+      hosts = HOST_COPILOT;
       break;
     case "codex":
     case "agy":
@@ -92,12 +118,17 @@ function bind(backend: Backend, user: UserAi): Backend | null {
     default:
       return backend.apiKeyEnv ? withKey() : null;
   }
+  const inLogin = new Set(Object.keys(login).map((name) => name.toUpperCase()));
   return {
     ...backend,
     login,
     // The person's login stands in for the host's sign-in folders the backend required.
     requiresEnv: [],
-    env: Object.fromEntries(Object.entries(backend.env).filter(([name]) => !(name in login))),
+    env: Object.fromEntries(
+      Object.entries(backend.env).filter(
+        ([name]) => !inLogin.has(name.toUpperCase()) && !hosts.test(name),
+      ),
+    ),
   };
 }
 
