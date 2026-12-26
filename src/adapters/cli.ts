@@ -10,6 +10,7 @@ import { keysInUse, redactKeys, secretsIn } from "../redact.ts";
 import { withoutSecrets } from "../secret-env.ts";
 import { prepareMcp } from "./cli-mcp.ts";
 import type { McpInvocation, PreparedMcp } from "./cli-mcp.ts";
+import { codexFlags, withCodexFlags } from "./codex-flags.ts";
 import {
   privateFolder,
   privateFolders,
@@ -223,8 +224,9 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * from `mcpConfig` (the folder's own .mcp.json, or none), and moves the per-folder parts of its
  * system prompt into the first message, so runs in different folders share a prompt cache.
  * Hooks, settings and CLAUDE.md still load. Copilot drops its built-in MCP servers, such as
- * GitHub's, and Codex searches the web from OpenAI's cache rather than live pages, which it
- * otherwise fetches when approvals and the sandbox are off. Antigravity and chats ignore it.
+ * GitHub's, and Codex is asked to search the web from OpenAI's cache. With approvals and the
+ * sandbox off, as they are here, Codex turns that into live pages wherever those are allowed (so
+ * in 0.172.0 and 0.180.0). Antigravity and chats ignore it.
  *
  * An agent given `session` keeps the CLI's session, or carries on the one with its id; chats never
  * keep one. `sessionId` is the session's id when it is known up front: Claude Code and Copilot
@@ -336,8 +338,8 @@ export function buildInvocation(
     }
     case "codex":
       // -c values that aren't valid TOML are read as plain strings, so no quotes are needed.
-      // Newer releases call -c deprecated, but their flags for these settings (--effort,
-      // --service-tier and --web-search) came in 0.180.0, and an older CLI fails on them.
+      // Newer releases call -c deprecated. A CLI that has flags of its own for the effort, speed
+      // and web search gets those instead when it is run (see withCodexFlags).
       // `exec resume` takes the run's options as its own, all but --color, which stays exec's.
       return {
         args: [
@@ -360,7 +362,7 @@ export function buildInvocation(
                 "--ignore-user-config",
                 "--ignore-rules",
               ]),
-          // Without a sandbox, search defaults to live pages: slower, and open to injection.
+          // Codex still searches live pages where it may, since full access promotes cached to live.
           ...(lean ? ["-c", "web_search=cached"] : []),
           ...(agent ? (mcp.settings ?? []) : []).flatMap((setting) => ["-c", setting]),
           ...Object.entries(agent ? (settings.codex ?? {}) : {}).flatMap(([key, value]) => [
@@ -619,6 +621,7 @@ export function createCliAdapter(
     images: string[],
     mcp: PreparedMcp,
     settings: SettingsInvocation,
+    flags: ReadonlySet<string>,
     schemaFile?: string,
     refused?: UsageFileRefused,
   ): AsyncGenerator<OutputEvent> {
@@ -637,7 +640,7 @@ export function createCliAdapter(
       images.length && !text.trim()
         ? `See the attached image${images.length > 1 ? "s" : ""}.`
         : text;
-    const { args, stdin, json, env, sessionId } = buildInvocation(
+    const invocation = buildInvocation(
       backend,
       prompt,
       input.effort,
@@ -651,6 +654,12 @@ export function createCliAdapter(
       settings,
       input.replySchema && { schema: input.replySchema, file: schemaFile },
     );
+    const { stdin, json, env, sessionId } = invocation;
+    const args = withCodexFlags(invocation.args, flags, [
+      ...Object.keys((agent && settings.codex) || {}),
+      // `exec resume` refuses --service-tier.
+      ...(session?.id ? ["service_tier"] : []),
+    ]);
     const childVariables = { ...childEnv(backend), ...env, ...mcp.env };
     const servers = agent ? (input.mcpServers ?? []) : [];
     const secrets = [
@@ -822,6 +831,10 @@ export function createCliAdapter(
         throw new BackendError("unavailable", `${backend.label} cannot read ${mime} files`);
       }
     }
+    const flags =
+      backend.adapter === "codex"
+        ? await readCodexFlags(spawn, backend, input.signal)
+        : new Set<string>();
     removeLeftoverImages(Math.max(timeoutMs, agentTimeoutMs, AGENT_TIMEOUT_MS));
     const images: string[] = [];
     // A chat stays tool-free, so it never gets a server.
@@ -856,12 +869,12 @@ export function createCliAdapter(
         schemaFile = writePrivateJson("schema", input.replySchema);
       }
       try {
-        yield* run(backend, input, images, mcp, settings, schemaFile?.file);
+        yield* run(backend, input, images, mcp, settings, flags, schemaFile?.file);
       } catch (error) {
         if (!(error instanceof UsageFileRefused)) throw error;
         // An older Copilot: it runs without the flag, and reports no usage.
         withoutUsageFile.add(backend.command ?? backend.adapter);
-        yield* run(backend, input, images, mcp, settings, schemaFile?.file, error);
+        yield* run(backend, input, images, mcp, settings, flags, schemaFile?.file, error);
       }
     } finally {
       mcp.remove();
@@ -888,40 +901,66 @@ export interface ForgetOptions {
   home?: string;
 }
 
-/** Runs a CLI to its end, or to its timeout, without minding how it ends. */
+/**
+ * Runs a CLI to its end, or to its timeout, and resolves to what it printed, or null when it
+ * failed: this never rejects. When `signal` aborts, it resolves at once and the CLI is stopped.
+ */
 function runQuietly(
   spawn: SpawnFn,
   command: string,
   args: string[],
   env: Record<string, string>,
-): Promise<void> {
+  signal?: AbortSignal,
+): Promise<string | null> {
   return new Promise((resolve) => {
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(command, args, { cwd: sandboxDir(), env, ...TREE_OPTIONS });
     } catch {
-      resolve();
+      resolve(null);
       return;
     }
     const tree = processTree(child);
     const timer = setTimeout(() => tree.stop(), FORGET_TIMEOUT_MS);
     timer.unref();
-    const done = () => {
+    let printed = "";
+    const done = (output: string | null) => {
       clearTimeout(timer);
-      resolve();
+      signal?.removeEventListener("abort", abort);
+      resolve(output);
     };
-    child.on("error", done);
-    child.on("close", done);
+    const abort = () => {
+      tree.stop();
+      done(null);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    child.on("error", () => done(null));
+    child.on("close", (code) => done(code === 0 ? printed : null));
     void tree.stopped.then(() => {
       child.stdout.destroy();
       child.stderr.destroy();
-      done();
+      done(null);
     });
     child.stdin.on("error", () => {});
     child.stdin.end();
-    child.stdout.resume();
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (printed += chunk));
     child.stderr.resume();
   });
+}
+
+/** The newer flags the backend's Codex has (see codexFlags), or a `cancelled` error. */
+async function readCodexFlags(
+  spawn: SpawnFn,
+  backend: Backend,
+  signal: AbortSignal,
+): Promise<ReadonlySet<string>> {
+  const command = backend.command ?? backend.adapter;
+  const env = childEnv(backend);
+  const flags = await codexFlags(spawn, command, env, signal, (stop) =>
+    runQuietly(spawn, command, ["exec", "--help"], env, stop),
+  );
+  if (signal.aborted) throw new BackendError("cancelled", "Request cancelled");
+  return flags;
 }
 
 /**

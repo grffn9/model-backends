@@ -243,7 +243,7 @@ test("an unattended Copilot agent drops the built-in MCP servers; an interactive
   assert.ok(!interactive.includes("--disable-builtin-mcps"));
 });
 
-test("an unattended Codex agent searches the web cache, not live pages; an interactive one doesn't change", () => {
+test("an unattended Codex agent asks for cached web search; an interactive one doesn't change", () => {
   const backend = makeBackend({ id: "c", adapter: "codex" });
   const settings = (args: string[]) =>
     args.flatMap((arg, i) => (args[i - 1] === "-c" ? [arg] : []));

@@ -164,7 +164,8 @@ export interface GenerateInput {
    * Agent runs only: no one is reading this run, as in an automated build. Claude Code then runs
    * lean (see buildInvocation): its default output style, only the folder's own .mcp.json, and
    * a system prompt runs in other folders can share a cache with. Hooks and CLAUDE.md still load.
-   * Copilot runs without its built-in MCP servers, and Codex uses cached web search, not live.
+   * Copilot runs without its built-in MCP servers, and Codex is asked for cached web search,
+   * though with full access it searches live pages where that is allowed.
    */
   unattended?: boolean;
   /**

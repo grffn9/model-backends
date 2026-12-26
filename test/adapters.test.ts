@@ -37,7 +37,7 @@ import type {
   GenerateInput,
   OutputEvent,
 } from "../src/types.ts";
-import { antFolder, makeBackend, ownTempFolder, removeAntFolders } from "./helpers.ts";
+import { antFolder, makeBackend, olderCodex, ownTempFolder, removeAntFolders } from "./helpers.ts";
 
 /** The sandbox folder's name: each user's own, where the system has user ids. */
 const SANDBOX = ["model-backends-sandbox", process.getuid?.()]
@@ -674,10 +674,10 @@ function fakeCodex(after = "") {
       process.stdout.write(JSON.stringify({ type: "turn.completed", usage }) + "\\n");
       ${after}
     });`;
-  const spawnFn = ((_command, args, options) => {
+  const spawnFn = olderCodex(((_command, args, options) => {
     images.push(...args.filter((arg) => arg.startsWith("--image=")).map((arg) => arg.slice(8)));
     return spawn(process.execPath, ["-e", script, "--", ...args], options);
-  }) as SpawnFn;
+  }) as SpawnFn);
   return { spawnFn, images };
 }
 
@@ -835,10 +835,10 @@ function schemaCodex(then = "") {
     console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }));
     console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }));
     ${then}`;
-  const spawnFn = ((_command, args, options) => {
+  const spawnFn = olderCodex(((_command, args, options) => {
     files.push(args[args.indexOf("--output-schema") + 1] as string);
     return spawn(process.execPath, ["-e", script, files.at(-1) as string], options);
-  }) as SpawnFn;
+  }) as SpawnFn);
   return { spawnFn, files };
 }
 
