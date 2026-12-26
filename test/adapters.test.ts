@@ -1661,6 +1661,73 @@ test("a prompt Gemini blocks is not billed, so its token counts are not usage", 
   assert.deepEqual(await drainFailing(geminiAdapter, geminiBackend, "refused"), []);
 });
 
+/** The error Gemini answers a call with, or sends in a stream. */
+const geminiError = (code: number, message: string, details: unknown[]) =>
+  JSON.stringify({ error: { code, message, status: "RESOURCE_EXHAUSTED", details } }, null, 2);
+
+const retryInfo = (retryDelay: unknown) => ({
+  "@type": "type.googleapis.com/google.rpc.RetryInfo",
+  retryDelay,
+});
+
+const quotaFailure = (...quotaIds: string[]) => ({
+  "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+  violations: quotaIds.map((quotaId) => ({ quotaId })),
+});
+
+/** Runs Gemini against this error, and returns the failure. */
+async function geminiFailure(status: number, body: string, headers: Record<string, string> = {}) {
+  process.env.TEST_KEY = "key";
+  globalThis.fetch = (async () =>
+    new Response(body, { status, headers })) as unknown as typeof fetch;
+  let failure: BackendError | undefined;
+  await assert.rejects(drain(geminiAdapter, geminiBackend), (error: BackendError) => {
+    failure = error;
+    return true;
+  });
+  assert.ok(failure);
+  return failure;
+}
+
+test("a Gemini 429 pauses for the retry delay in its body", async () => {
+  // Long enough that the details come after the part of the body an error keeps.
+  const message = `You exceeded your current quota. ${"x".repeat(400)}`;
+  const perMinute = quotaFailure("GenerateRequestsPerMinutePerProjectPerModel-FreeTier");
+  const pause = async (text: string, details: unknown[], headers?: Record<string, string>) => {
+    const failure = await geminiFailure(429, geminiError(429, text, details), headers);
+    assert.equal(failure.kind, "rate_limit");
+    return failure.retryAfterMs;
+  };
+  assert.equal(await pause(message, [perMinute, retryInfo("36s")]), 36_000);
+  assert.equal(await pause(message, [retryInfo("34.07s")]), 34_070);
+  assert.equal(await pause("limit: 0.5, limit: 05", [retryInfo("36s")]), 36_000);
+  // The header wins.
+  assert.equal(await pause(message, [retryInfo("36s")], { "retry-after": "5" }), 5000);
+  // A limit that lasts longer than its delay says is left to the caller's own pause.
+  for (const quotaId of ["GenerateRequestsPerDayPerProjectPerModel-FreeTier", "DailyTokens"]) {
+    const details = [quotaFailure("PerMinute", quotaId), retryInfo("36s")];
+    assert.equal(await pause(message, details), undefined, quotaId);
+  }
+  for (const text of [
+    `${message}\n* Quota exceeded for metric: requests, limit: 0, model: x`,
+    "Your project has exceeded its monthly spending cap.",
+  ]) {
+    assert.equal(await pause(text, [perMinute, retryInfo("36s")]), undefined, text);
+  }
+  for (const bad of [retryInfo("soon"), retryInfo(36), retryInfo(undefined), null, "36s"]) {
+    assert.equal(await pause(message, [bad]), undefined, JSON.stringify(bad));
+  }
+  for (const body of ["", "not JSON", "null", '{"error":"x"}', '{"error":{"details":{}}}']) {
+    assert.equal((await geminiFailure(429, body)).retryAfterMs, undefined, body);
+  }
+
+  // The same error can come in a stream.
+  const event = JSON.stringify(JSON.parse(geminiError(429, message, [retryInfo("36s")])));
+  const failure = await geminiFailure(200, `data: ${event}\n\n`);
+  assert.equal(failure.kind, "rate_limit");
+  assert.equal(failure.retryAfterMs, 36_000);
+});
+
 const claudeSse = (events: ({ type: string } & Record<string, unknown>)[]): string =>
   events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
 
