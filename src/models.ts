@@ -299,6 +299,8 @@ interface Entry extends ModelList {
   /** When a refresh last asked for this list, even if it reused the one it had. */
   usedAt: number;
   pending: Promise<void> | null;
+  /** A forced list waiting for the pending one, which began before it was asked for. */
+  queued: Promise<void> | null;
 }
 
 /** How long a person's list is kept after the last refresh that asked for it. */
@@ -387,9 +389,17 @@ export class ModelLists {
       attemptedAt: -Infinity,
       usedAt: now,
       pending: null,
+      queued: null,
     };
     entry.usedAt = now;
-    if (entry.pending) return entry.pending;
+    if (entry.pending) {
+      if (!force) return entry.pending;
+      entry.queued ??= entry.pending.then(() => {
+        entry.queued = null;
+        return this.refreshOne(entries, key, backend, true);
+      });
+      return entry.queued;
+    }
     if (!force && now - entry.attemptedAt < this.ttlMs) return Promise.resolve();
     entry.attemptedAt = now;
     entries.set(key, entry);

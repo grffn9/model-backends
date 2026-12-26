@@ -1320,3 +1320,41 @@ test("a background read that never answers still times out", async () => {
   await live.refresh([antigravityAccount], true);
   assert.match(live.get("agy").error ?? "", /did not answer/);
 });
+
+test("a number a provider sends as null is missing, not 0", () => {
+  const window = { used_percent: null, limit_window_seconds: 18_000, reset_at: 0 };
+  assert.throws(() => parseCodexUsage({ rate_limit: { primary_window: window } }), LiveUsageError);
+
+  const quota = (fields: object) => {
+    const body = structuredClone(copilotExhausted);
+    Object.assign(body.quota_snapshots.premium_interactions, { entitlement: 100 }, fields);
+    return parseCopilotQuota(body);
+  };
+  assert.equal(quota({ remaining: 40, credits_used: null })[0]?.used, 60);
+  assert.throws(() => quota({ remaining: null, quota_remaining: null }), LiveUsageError);
+});
+
+test("a forced read waits out one already running, then reads again", async () => {
+  const waiting: ((limits: LimitUsage[]) => void)[] = [];
+  const reader: LiveReader = () => new Promise((resolve) => waiting.push(resolve));
+  const live = new LiveUsage({ copilot: reader }, { now: clock().now });
+  const before = live.refresh([copilotAccount]);
+  const forced = Promise.all([
+    live.refresh([copilotAccount], true),
+    live.refresh([copilotAccount], true),
+  ]);
+  waiting[0]?.(credits(5000)); // Read from the billing source the user switched away from.
+  await before;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(waiting.length, 2, "both forced callers share one new read");
+  waiting[1]?.(credits(0));
+  await forced;
+  assert.equal(live.get("ghcp").limits?.[0]?.used, 0);
+});
+
+test("a forced read that waited still respects a rate limit", async () => {
+  const { reader, calls } = scriptedReader([limited(600_000), credits(1)]);
+  const live = new LiveUsage({ copilot: reader }, { now: clock().now });
+  await Promise.all([live.refresh([copilotAccount]), live.refresh([copilotAccount], true)]);
+  assert.equal(calls(), 1);
+});
