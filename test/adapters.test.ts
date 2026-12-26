@@ -1165,6 +1165,28 @@ test("an OpenAI-compatible JSON error sent with a 200 fails as its own status wo
   assert.equal(textOf(await drain(openaiAdapter, backend)), "Hello");
 });
 
+test("a reply sent in parts streams its text and leaves out its thinking", async () => {
+  process.env.TEST_KEY = "key";
+  const backend = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const chunk = (content: unknown) => JSON.stringify({ choices: [{ delta: { content } }] });
+  const thinking = { type: "thinking", thinking: [{ type: "text", text: "Hmm" }] };
+  const text = (value: unknown) => ({ type: "text", text: value });
+  // As Mistral's reasoning models send it: thinking, then both, then plain strings.
+  globalThis.fetch = (async () =>
+    sseResponse([
+      chunk([thinking]),
+      chunk([thinking, text("Hel"), text("lo")]),
+      chunk([]),
+      chunk([null, text(null), { type: "reference", text: "[1]" }]),
+      chunk(" there"),
+      "[DONE]",
+    ])) as unknown as typeof fetch;
+  assert.deepEqual(await drain(openaiAdapter, backend), [
+    { type: "text", text: "Hello" },
+    { type: "text", text: " there" },
+  ]);
+});
+
 test("OpenAI-compatible adapter streams text and usage", async () => {
   process.env.TEST_KEY = "key";
   let sent: { url: string; auth: string | null; body: Record<string, unknown> } | undefined;

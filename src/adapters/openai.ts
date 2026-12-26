@@ -6,9 +6,12 @@ import type { Adapter, Attachment, GenerateInput, OutputEvent } from "../types.t
 import { errorFromEvent, errorFromFetch, errorFromStatus, readSse } from "./http.ts";
 import type { StreamError } from "./http.ts";
 
+/** A part of a reply that Mistral's reasoning models send as a list, as they think and just after. */
+type ReplyPart = { type?: string; text?: unknown } | null;
+
 interface StreamChunk {
   choices?: {
-    delta?: { content?: string | null; refusal?: string | null };
+    delta?: { content?: string | ReplyPart[] | null; refusal?: string | null };
     finish_reason?: string | null;
   }[];
   usage?: ChunkUsage | null;
@@ -66,6 +69,18 @@ function usageEvent(usage: ChunkUsage): OutputEvent {
  * https://docs.mistral.ai/api/endpoint/chat
  */
 const FAILED: readonly string[] = ["insufficient_system_resource", "aborted", "error"];
+
+/**
+ * The answer's text in a piece of a reply, without the thinking a list may also hold.
+ * https://docs.mistral.ai/capabilities/reasoning
+ */
+function textIn(content: string | ReplyPart[] | null | undefined): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (part?.type === "text" && typeof part.text === "string" ? part.text : ""))
+    .join("");
+}
 
 type ContentPart =
   { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
@@ -214,7 +229,8 @@ export const openaiAdapter: Adapter = async function* (backend, input) {
       }
       if (chunk.error) throw errorFromEvent(chunk.error, keys);
       const choice = chunk.choices?.[0];
-      const { content: text, refusal } = choice?.delta ?? {};
+      const { content, refusal } = choice?.delta ?? {};
+      const text = textIn(content);
       const finishReason = choice?.finish_reason;
       if (finishReason) ended = true;
       // Usage comes in a later chunk, so a refusal or failure waits for the end of the stream.
