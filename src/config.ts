@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
+import { commandOf } from "./commands.ts";
 import { EFFORT_SLOT } from "./effort.ts";
 import { isLocalBackend } from "./local-servers.ts";
 import { BUILTIN_ADAPTERS, EFFORTS, LIVE_USAGE_SOURCES } from "./types.ts";
@@ -18,12 +19,6 @@ type Raw = Record<string, unknown>;
 
 const VARIABLE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
 const WINDOWS = ["minute", "hour", "5h", "day", "week", "month"];
-const DEFAULT_COMMANDS: Record<string, string> = {
-  copilot: "copilot",
-  agy: "agy",
-  "claude-cli": "claude",
-  codex: "codex",
-};
 /** Fields parseConnections reads from a backend. Anything else is left in extras for the app. */
 const BACKEND_FIELDS = new Set([
   "id",
@@ -221,7 +216,7 @@ function parseBackend(
   if (model.includes(EFFORT_SLOT) && !efforts.length) {
     throw new ConfigError(`${where}.model with ${EFFORT_SLOT} needs efforts`);
   }
-  const command = optionalText(raw.command) || DEFAULT_COMMANDS[adapter];
+  const command = commandOf({ adapter, command: optionalText(raw.command) });
 
   return {
     id,

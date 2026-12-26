@@ -4,6 +4,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { spawn as crossSpawn } from "cross-spawn";
+import { commandOf } from "../commands.ts";
 import { applyEffort } from "../effort.ts";
 import { mcpSecrets } from "../mcp-secrets.ts";
 import { keysInUse, redactKeys, secretsIn } from "../redact.ts";
@@ -401,7 +402,7 @@ export function buildInvocation(
       const withPrompt = [...flags, "-p", prompt];
       const onStdin =
         prompt.includes("\0") ||
-        commandLineLength(backend.command ?? backend.adapter, withPrompt) > COMMAND_LINE_LIMIT;
+        commandLineLength(commandOf(backend) ?? backend.adapter, withPrompt) > COMMAND_LINE_LIMIT;
       return {
         args: onStdin ? [...flags, "--input-format", "stream-json", "-p", ""] : withPrompt,
         ...(onStdin
@@ -623,7 +624,7 @@ export function createCliAdapter(
     refused?: UsageFileRefused,
   ): AsyncGenerator<OutputEvent> {
     const agent = Boolean(input.folder);
-    const command = backend.command ?? backend.adapter;
+    const command = commandOf(backend) ?? backend.adapter;
     const usageFile =
       backend.adapter === "copilot" && !withoutUsageFile.has(command) ? usageFilePath() : undefined;
     const mcpConfig = input.folder ? path.join(input.folder, ".mcp.json") : "";
@@ -939,7 +940,7 @@ export async function forgetCliSession(
   const env = childEnv(backend, options.env ?? process.env);
   const home = options.home ?? os.homedir();
   const spawn = options.spawn ?? (crossSpawn as unknown as SpawnFn);
-  const command = backend.command ?? backend.adapter;
+  const command = commandOf(backend) ?? backend.adapter;
   try {
     switch (backend.adapter) {
       case "claude-cli": {
