@@ -485,3 +485,27 @@ test("another Copilot failure is not tried again", async () => {
   await assert.rejects(askCopilot(failing, "copilot-broken"), /boom/);
   assert.equal(starts, 1);
 });
+
+test("usage a caller stopped at isn't counted again by the session's next run", async () => {
+  const folder = tempFolder();
+  const run = async (total: number, session: { id?: string }, stop = false) => {
+    const { spawnFn } = recordingCli(claudeResult(total, 0, 0));
+    const events: OutputEvent[] = [];
+    const input: GenerateInput = {
+      messages: [{ role: "user", content: "hi" }],
+      attachments: [],
+      signal: new AbortController().signal,
+      folder,
+      session,
+    };
+    const backend = makeBackend({ id: "c", adapter: "claude-cli" });
+    for await (const event of createCliAdapter(spawnFn)(backend, input)) {
+      events.push(event);
+      if (stop && event.type === "usage") break;
+    }
+    return events;
+  };
+  const [id] = sessionsOf(await run(100, {}));
+  assert.deepEqual(usageOf(await run(250, { id }, true)), [{ input: 150, output: 0 }]);
+  assert.deepEqual(usageOf(await run(300, { id })), [{ input: 50, output: 0 }]);
+});

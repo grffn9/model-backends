@@ -789,7 +789,11 @@ export function createCliAdapter(
         if (clean.trim()) printed = true;
         if (stream) {
           yield* show(stream.push(clean));
-          yield* usageEvent(stream.usage);
+          const reports = usageEvent(stream.usage);
+          // Kept before it goes out: a caller may stop at it, and the session's next run would
+          // then count it again.
+          if (stream.usage && reported) rememberUsage(reported, stream.usage);
+          yield* reports;
         } else {
           yield* say(clean);
         }
@@ -798,8 +802,8 @@ export function createCliAdapter(
       const outcome = stream?.finish();
       // Copilot's file has every model's tokens and its credits; its stream has neither.
       const total = (usageFile && readUsageFile(usageFile)) || (outcome?.usage ?? null);
-      yield* usageEvent(total);
       if (total && reported) rememberUsage(reported, total);
+      yield* usageEvent(total);
 
       if (input.signal.aborted) throw new BackendError("cancelled", "Request cancelled");
       if (timedOut) throw new BackendError("timeout", `${command} timed out`);
