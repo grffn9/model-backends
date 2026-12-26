@@ -323,6 +323,52 @@ test("an expiring token is refreshed with the client secret, close to its expiry
   assert.equal(form.get("client_secret"), "shh");
 });
 
+test("refreshes of one token at the same time share a request, since it can be used once", async () => {
+  const token = { accessToken: "ghu_old", refreshToken: "ghr_once", expiresAt: 1000 };
+  const used = new Set<string>();
+  const fake = fakeFetch((request) => {
+    const form = new URLSearchParams(request.body);
+    const key = `${form.get("client_id")} ${form.get("refresh_token")}`;
+    if (used.has(key)) return { json: { error: "bad_refresh_token" } };
+    used.add(key);
+    return { json: { access_token: `new ${key}`, refresh_token: "ghr_next", expires_in: 28800 } };
+  });
+  const options = { fetch: fake.fetch, now: 0 };
+  const refreshed = await Promise.all([
+    refreshGitHubToken(token, APP, options),
+    refreshGitHubToken({ ...token }, APP, options),
+    refreshGitHubToken({ ...token, refreshToken: "ghr_other" }, APP, options),
+    refreshGitHubToken(token, { ...APP, clientId: "Iv1.other" }, options),
+  ]);
+  assert.deepEqual(
+    refreshed.map((got) => got.accessToken),
+    [
+      "new Iv1.test ghr_once",
+      "new Iv1.test ghr_once",
+      "new Iv1.test ghr_other",
+      "new Iv1.other ghr_once",
+    ],
+  );
+  assert.equal(fake.requests.length, 3);
+});
+
+test("a shared refresh that fails gives each caller its own token, and is tried again", async () => {
+  const token = { accessToken: "ghu_old", refreshToken: "ghr_retry", expiresAt: 1000 };
+  const copy = { ...token };
+  const fake = fakeFetch((_request, index) =>
+    index === 0 ? new TypeError("fetch failed") : { json: { access_token: "ghu_new" } },
+  );
+  const options = { fetch: fake.fetch, now: 0 };
+  const [first, second] = await Promise.all([
+    refreshGitHubToken(token, APP, options),
+    refreshGitHubToken(copy, APP, options),
+  ]);
+  assert.equal(first, token);
+  assert.equal(second, copy);
+  assert.equal(fake.requests.length, 1);
+  assert.equal((await refreshGitHubToken(token, APP, options)).accessToken, "ghu_new");
+});
+
 test("a token that can't be refreshed comes back as it was", async () => {
   const token = { accessToken: "ghu_old", refreshToken: "ghr_1", expiresAt: 1000 };
   const never = fakeFetch(() => ({ json: {} }));

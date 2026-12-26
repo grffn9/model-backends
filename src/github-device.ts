@@ -215,11 +215,19 @@ export async function waitForDeviceSignIn(
   }
 }
 
+/** Refreshes under way, by client id and refresh token. */
+const refreshing = new Map<string, Promise<GitHubToken | null>>();
+
 /**
  * The token to run on: the same one while it has more than REFRESH_EARLY_MS left (or never
  * expires), else a refreshed one when the app has the client secret to refresh with. When it
  * can't be refreshed, or GitHub can't be reached, the old token comes back and the run that
  * uses it reports when it has run out. Save the result whenever it differs.
+ *
+ * GitHub takes a refresh token once, and refreshing ends the old access token too. Calls in this
+ * process that refresh the same token at the same time share one request and its result. An app
+ * with several processes must hold a lock of its own while it loads, refreshes and saves a token,
+ * or load the saved token again when a refresh gives the old one back.
  */
 export async function refreshGitHubToken(
   token: GitHubToken,
@@ -228,21 +236,41 @@ export async function refreshGitHubToken(
 ): Promise<GitHubToken> {
   const now = options.now ?? Date.now();
   if (!token.expiresAt || now < token.expiresAt - REFRESH_EARLY_MS) return token;
-  if (!app.clientSecret || !token.refreshToken) return token;
-  let got: Record<string, unknown>;
+  const { clientId, clientSecret } = app;
+  const { refreshToken } = token;
+  if (!clientSecret || !refreshToken) return token;
+  const key = JSON.stringify([clientId, refreshToken]);
+  let request = refreshing.get(key);
+  if (!request) {
+    request = requestRefresh(clientId, clientSecret, refreshToken, now, options.fetch).finally(() =>
+      refreshing.delete(key),
+    );
+    refreshing.set(key, request);
+  }
+  return (await request) ?? token;
+}
+
+/** The refreshed token, or null when GitHub refused or couldn't be reached. */
+async function requestRefresh(
+  clientId: string,
+  clientSecret: string,
+  refreshToken: string,
+  now: number,
+  fetchFn: FetchFn | undefined,
+): Promise<GitHubToken | null> {
   try {
-    got = await githubPost(
+    const got = await githubPost(
       GITHUB_TOKEN_URL,
       {
-        client_id: app.clientId,
-        client_secret: app.clientSecret,
+        client_id: clientId,
+        client_secret: clientSecret,
         grant_type: "refresh_token",
-        refresh_token: token.refreshToken,
+        refresh_token: refreshToken,
       },
-      options.fetch,
+      fetchFn,
     );
+    return tokenFrom(got, now);
   } catch {
-    return token;
+    return null;
   }
-  return tokenFrom(got, now) ?? token;
 }
