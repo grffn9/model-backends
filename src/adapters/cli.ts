@@ -224,8 +224,9 @@ export function flatten(messages: ChatMessage[], instructions?: string): string 
  * from `mcpConfig` (the folder's own .mcp.json, or none), and moves the per-folder parts of its
  * system prompt into the first message, so runs in different folders share a prompt cache.
  * Hooks, settings and CLAUDE.md still load. Copilot drops its built-in MCP servers, such as
- * GitHub's, and Codex searches the web from OpenAI's cache rather than live pages, which it
- * otherwise fetches when approvals and the sandbox are off. Antigravity and chats ignore it.
+ * GitHub's, and Codex is asked to search the web from OpenAI's cache. With approvals and the
+ * sandbox off, as they are here, Codex turns that into live pages wherever those are allowed (so
+ * in 0.172.0 and 0.180.0). Antigravity and chats ignore it.
  *
  * An agent given `session` keeps the CLI's session, or carries on the one with its id; chats never
  * keep one. `sessionId` is the session's id when it is known up front: Claude Code and Copilot
@@ -361,7 +362,7 @@ export function buildInvocation(
                 "--ignore-user-config",
                 "--ignore-rules",
               ]),
-          // Without a sandbox, search defaults to live pages: slower, and open to injection.
+          // Codex still searches live pages where it may, since full access promotes cached to live.
           ...(lean ? ["-c", "web_search=cached"] : []),
           ...(agent ? (mcp.settings ?? []) : []).flatMap((setting) => ["-c", setting]),
           ...Object.entries(agent ? (settings.codex ?? {}) : {}).flatMap(([key, value]) => [
