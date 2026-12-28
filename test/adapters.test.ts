@@ -950,6 +950,59 @@ test("HTTP statuses map to failure kinds", () => {
   assert.equal(parseRetryAfter("nonsense"), undefined);
 });
 
+/** Groq's reply to a prompt over its tokens-per-minute limit, with a made-up organization. */
+const TOO_LARGE = {
+  message:
+    "Request too large for model `m` in organization `org_x` service tier `on_demand` on tokens per minute (TPM): Limit 6000, Requested 7000, please reduce your message size and try again.",
+  type: "tokens",
+  code: "rate_limit_exceeded",
+};
+
+test("a 413 that names a rate limit is a limit that pauses nothing", () => {
+  const of = (error: unknown, retryAfter?: string) => {
+    const failure = errorFromStatus(413, JSON.stringify({ error }), retryAfter);
+    return [failure.kind, failure.retryAfterMs];
+  };
+  assert.deepEqual(of(TOO_LARGE), ["rate_limit", 0]);
+  assert.deepEqual(of(TOO_LARGE, "7200"), ["rate_limit", 0]);
+  assert.deepEqual(of({ type: "rate_limit_error" }), ["rate_limit", 0]);
+  // The code counts, not a prompt or message that happens to hold its name.
+  for (const error of [
+    { message: "rate_limit_exceeded", type: "invalid_request_error" },
+    { code: "context_length_exceeded" },
+    "rate_limit_exceeded",
+    null,
+  ]) {
+    assert.deepEqual(of(error, "7"), ["bad_request", undefined], JSON.stringify(error));
+  }
+  for (const body of ["", "null", "<h1>413 Request Entity Too Large</h1>"]) {
+    assert.equal(errorFromStatus(413, body).kind, "bad_request", body);
+  }
+  // Another status keeps its kind.
+  const body = JSON.stringify({ error: TOO_LARGE });
+  assert.equal(errorFromStatus(400, body).kind, "bad_request");
+  assert.equal(errorFromStatus(429, body).retryAfterMs, undefined);
+});
+
+test("the OpenAI-compatible adapter reports a 413 limit, also inside a stream", async () => {
+  process.env.TEST_KEY = "key";
+  const openai = makeBackend({ id: "d", baseUrl: "https://example.test", apiKeyEnv: "TEST_KEY" });
+  const unnamed = { ...TOO_LARGE, code: undefined };
+  const cases: [Response, FailureKind, number | undefined][] = [
+    [Response.json({ error: TOO_LARGE }, { status: 413 }), "rate_limit", 0],
+    [Response.json({ error: unnamed }, { status: 413 }), "bad_request", undefined],
+    [sseResponse([JSON.stringify({ error: { ...TOO_LARGE, status: 413 } })]), "rate_limit", 0],
+    [sseResponse([JSON.stringify({ error: { ...unnamed, code: 413 } })]), "bad_request", undefined],
+  ];
+  for (const [response, kind, retryAfterMs] of cases) {
+    globalThis.fetch = (async () => response) as unknown as typeof fetch;
+    await assert.rejects(drain(openaiAdapter, openai), (thrown: BackendError) => {
+      assert.deepEqual([thrown.kind, thrown.retryAfterMs], [kind, retryAfterMs]);
+      return true;
+    });
+  }
+});
+
 test("SSE parser handles events split across chunks", async () => {
   const encoder = new TextEncoder();
   const body = new ReadableStream<Uint8Array>({
