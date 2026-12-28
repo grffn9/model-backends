@@ -20,25 +20,6 @@ export function kindOfStatus(status: number): FailureKind {
 
 const shorten = (detail: string): string => detail.replace(/\s+/g, " ").slice(0, 300);
 
-/**
- * The failure a provider's HTTP error stands for, with the first 300 characters of its reply. A
- * reply can quote the key, and a key cut in half no longer matches, so take it out first:
- * `errorFromStatus(status, redactKeys(text, keysInUse(backend)), retryAfter)`.
- */
-export function errorFromStatus(
-  status: number,
-  detail: string,
-  retryAfter?: string | null,
-): BackendError {
-  const message = `HTTP ${status}: ${shorten(detail)}`;
-  const kind = kindOfStatus(status);
-  return new BackendError(
-    kind,
-    message,
-    kind === "rate_limit" ? parseRetryAfter(retryAfter) : undefined,
-  );
-}
-
 /** The error a host sends inside a stream, once its HTTP status has already said 200. */
 export interface StreamError {
   code?: number | string | null;
@@ -74,10 +55,61 @@ const LIMIT_NAMES: readonly unknown[] = [
   "organization_usage_limit_exceeded",
 ];
 
+const namesLimit = ({ code, type }: StreamError): boolean =>
+  [code, type].some((name) => LIMIT_NAMES.includes(name));
+
 /** The HTTP status an error event names. A host's own numbering, such as 1302, isn't one. */
-function statusOf({ code, status, type }: StreamError): number | undefined {
+function statusOf(error: StreamError): number | undefined {
+  const { code, status } = error;
   const named = [code, status].map(Number).find((n) => Number.isInteger(n) && n >= 400 && n < 600);
-  return named ?? ([code, type].some((name) => LIMIT_NAMES.includes(name)) ? 429 : undefined);
+  return named ?? (namesLimit(error) ? 429 : undefined);
+}
+
+/**
+ * The failure a status stands for. Groq answers a prompt that is by itself over its tokens-per-minute
+ * limit with a 413 whose code is rate_limit_exceeded. Another provider or model may take it, and a
+ * wait won't help, so its retryAfterMs is 0: nothing to pause, since a shorter prompt works now.
+ */
+function failureOf(
+  status: number,
+  detail: string,
+  error: StreamError | null | undefined,
+  retryAfter?: string | null,
+): BackendError {
+  const message = `HTTP ${status}: ${shorten(detail)}`;
+  if (status === 413 && error && namesLimit(error)) {
+    return new BackendError("rate_limit", message, 0);
+  }
+  const kind = kindOfStatus(status);
+  return new BackendError(
+    kind,
+    message,
+    kind === "rate_limit" ? parseRetryAfter(retryAfter) : undefined,
+  );
+}
+
+/** The error in a body that is one JSON object, if it has one. */
+export function errorIn(body: string): StreamError | string | null | undefined {
+  try {
+    return (JSON.parse(body) as { error?: StreamError | string | null } | null)?.error;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The failure a provider's HTTP error stands for, with the first 300 characters of its reply. A
+ * reply can quote the key, and a key cut in half no longer matches, so take it out first:
+ * `errorFromStatus(status, redactKeys(text, keysInUse(backend)), retryAfter)`. Pass the whole reply,
+ * since a 413 is a limit only when the error in it says so.
+ */
+export function errorFromStatus(
+  status: number,
+  detail: string,
+  retryAfter?: string | null,
+): BackendError {
+  const error = status === 413 ? errorIn(detail) : undefined;
+  return failureOf(status, detail, typeof error === "object" ? error : undefined, retryAfter);
 }
 
 /** The error's own message without the keys. Nothing else in it, since the rest may quote the prompt. */
@@ -125,7 +157,7 @@ export function errorFromEvent(
   if (forbidden) return forbidden;
   const status = statusOf(error);
   const detail = messageOf(error, keys);
-  return status ? errorFromStatus(status, detail) : new BackendError("unavailable", detail);
+  return status ? failureOf(status, detail, error) : new BackendError("unavailable", detail);
 }
 
 /** The failure a thrown error stands for. Its message can hold the key: see redactError. */

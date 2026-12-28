@@ -8,6 +8,7 @@ import {
   errorFromFetch,
   errorFromForbidden,
   errorFromStatus,
+  errorIn,
   readSse,
 } from "./http.ts";
 import type { StreamError } from "./http.ts";
@@ -163,15 +164,6 @@ function watched(body: ReadableStream<Uint8Array>, onChunk: (chunk: Uint8Array) 
       },
     }),
   );
-}
-
-/** The error in a body that is one JSON object, if it has one. */
-function errorIn(body: string): StreamError | string | null | undefined {
-  try {
-    return (JSON.parse(body) as StreamChunk | null)?.error;
-  } catch {
-    return undefined;
-  }
 }
 
 /** Works with any OpenAI-compatible host: DeepSeek, OpenRouter, Groq, Together and others, or a local server. */

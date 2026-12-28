@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { errorFromStatus } from "../src/adapters/http.ts";
 import { runWithFallback } from "../src/fallback.ts";
 import type { FallbackOptions, RunEvent } from "../src/fallback.ts";
 import { BackendError } from "../src/types.ts";
@@ -76,6 +77,29 @@ test("a limit falls back to the next backend and pauses the account until its re
   assert.equal(text(again), "from b");
   assert.deepEqual(calls, ["a", "b", "b"]);
   assert.ok(again.some((event) => event.type === "skip" && event.backend === "a"));
+});
+
+test("a prompt too long for a limit moves on without pausing the account", async () => {
+  const ledger = new UsageLedger(":memory:");
+  const accounts = new Map([["groq", makeAccount("groq")]]);
+  const body = JSON.stringify({ error: { type: "tokens", code: "rate_limit_exceeded" } });
+  const { adapters, calls } = scripted({
+    a: fails(errorFromStatus(413, body)),
+    b: replies("from b"),
+  });
+  // Another model of the same account may have a higher limit.
+  const backends = [
+    makeBackend({ id: "a", account: "groq" }),
+    makeBackend({ id: "b", account: "groq" }),
+  ];
+  const events = await run({ backends, adapters, accounts, ledger });
+  assert.equal(text(events), "from b");
+  assert.ok(events.some((event) => event.type === "fallback" && event.kind === "rate_limit"));
+  assert.equal(ledger.headroom(makeAccount("groq"), NOW).cooldownUntil, null);
+  // The next prompt, which may be shorter, goes to the first one again.
+  await run({ backends, adapters, accounts, ledger });
+  assert.deepEqual(calls, ["a", "b", "a", "b"]);
+  ledger.close();
 });
 
 test("a per-model account pauses only the model that hit its limit", async () => {
