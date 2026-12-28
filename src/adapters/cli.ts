@@ -165,7 +165,8 @@ export type SpawnFn = (
 
 /**
  * A CLI's environment: no secrets (Copilot keeps the host's GitHub token, unless the backend
- * has a person's own login), then the backend's own variables, then its login.
+ * has a person's own login), then the backend's own variables, then its login. A key that Codex's
+ * own config names, and that is some backend's apiKeyEnv, has to be among the backend's variables.
  *
  * A Claude Code backend with a baseUrl runs on that Anthropic-compatible host, such as
  * OpenRouter's https://openrouter.ai/api, signed in with its own key: ANTHROPIC_BASE_URL, the
@@ -179,6 +180,7 @@ export function childEnv(
     NO_COLOR: "1",
     ...withoutSecrets(base, {
       keepGithubTokens: backend.adapter === "copilot" && !backend.login,
+      keepBedrockKey: backend.adapter === "claude-cli" && !backend.login && !backend.baseUrl,
     }),
   };
   for (const [key, value] of Object.entries(backend.env)) {

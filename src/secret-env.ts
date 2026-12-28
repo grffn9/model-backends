@@ -16,15 +16,37 @@ const SECRETS =
  */
 const COPILOT_HOST = /^(GH_TOKEN$|GITHUB_TOKEN$|COPILOT_GITHUB_TOKEN$|COPILOT_PROVIDERS?_)/i;
 
+/** Amazon Bedrock's key, which Claude Code signs in with itself when the host runs it on Bedrock. */
+const BEDROCK_KEY = "AWS_BEARER_TOKEN_BEDROCK";
+/** The names given to addSecretEnv, in upper case: Windows names have no fixed case. */
+const added = new Set<string>();
+
+/**
+ * Names more variables whose values are secrets, such as HF_TOKEN, so that withoutSecrets removes
+ * them too, for as long as this process runs. Loading a config does this for every apiKeyEnv in
+ * it, since a CLI on one backend must not get another's key. Call it for connections made in code.
+ */
+export function addSecretEnv(names: Iterable<string>): void {
+  for (const name of names) added.add(name.toUpperCase());
+}
+
 export interface WithoutSecretsOptions {
   /**
    * Keep GH_TOKEN, GITHUB_TOKEN, COPILOT_GITHUB_TOKEN and Copilot's own provider settings, for a
    * child that signs in to GitHub as the host.
    */
   keepGithubTokens?: boolean;
+  /**
+   * Keep AWS_BEARER_TOKEN_BEDROCK also when it was given to addSecretEnv, for a Claude Code that
+   * signs in as the host.
+   */
+  keepBedrockKey?: boolean;
 }
 
-/** A copy of the environment for a child process, without secrets or unset variables. */
+/**
+ * A copy of the environment for a child process, without secrets or unset variables. The keys a
+ * config names in apiKeyEnv are left out once it is loaded, whatever their names.
+ */
 export function withoutSecrets(
   env: Env,
   options: WithoutSecretsOptions = {},
@@ -32,7 +54,11 @@ export function withoutSecrets(
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined || SECRETS.test(key)) continue;
-    if (!options.keepGithubTokens && COPILOT_HOST.test(key)) continue;
+    const name = key.toUpperCase();
+    const kept = COPILOT_HOST.test(key)
+      ? options.keepGithubTokens
+      : !added.has(name) || (options.keepBedrockKey && name === BEDROCK_KEY);
+    if (!kept) continue;
     result[key] = value;
   }
   return result;
