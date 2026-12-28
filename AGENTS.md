@@ -34,7 +34,7 @@ A TypeScript library that connects AI token sources (subscription CLIs, API keys
 - Don't add a dependency without a one-line reason in the PR.
 - Code must work on Windows, macOS and Linux: use path helpers, not hard-coded separators or shell-specific scripts.
 - TypeScript must stay erasable (no enums or parameter properties), and relative imports keep their `.ts` extension; the build rewrites them.
-- Keep API keys out of CLI child environments: every CLI spawn goes through `withoutSecrets`. Add a new provider's key pattern there.
+- Keep API keys out of CLI child environments: every CLI spawn goes through `withoutSecrets`. Add a new provider's key pattern there. Loading a config adds each `apiKeyEnv` it names (`addSecretEnv`).
 - Keep API keys out of errors: text from a provider or CLI goes through `redactKeys` before it is shortened, thrown or stored. Add a CLI's new sign-in variable to `SIGN_IN_ENVS`; a test fails when the source names a secret that isn't removed.
 - CLI backends run tool-free in the empty sandbox folder unless the caller passes `folder` (agent mode).
 - Never store prompt text in the usage ledger.

@@ -3,6 +3,7 @@ import { parse } from "yaml";
 import { commandOf } from "./commands.ts";
 import { EFFORT_SLOT } from "./effort.ts";
 import { isLocalBackend } from "./local-servers.ts";
+import { addSecretEnv } from "./secret-env.ts";
 import { BUILTIN_ADAPTERS, EFFORTS, LIVE_USAGE_SOURCES } from "./types.ts";
 import type {
   Account,
@@ -258,6 +259,7 @@ function parseYaml(source: string): unknown {
 /**
  * Reads accounts and backends from YAML. ${VAR} reads the environment and ${VAR:-default}
  * supplies a fallback; merge keys (<<: *anchor) let backends share fields written once.
+ * From then on withoutSecrets removes every apiKeyEnv named here, whatever its name.
  */
 export function parseConnections(
   source: string,
@@ -280,6 +282,7 @@ export function parseConnections(
     return backend;
   });
   if (!backends.length) throw new ConfigError("at least one backend is required");
+  addSecretEnv(backends.flatMap((backend) => backend.apiKeyEnv ?? []));
   return { accounts, backends, extras, root };
 }
 
